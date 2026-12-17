@@ -233,7 +233,17 @@ fn fork_and_serve(prepared_copy: wl_clipboard_rs::copy::PreparedCopy) {
   unsafe {
     match libc::fork() {
       0 => {
-        // Child process - serve clipboard content
+        // Redirect stdio to /dev/null so callers capturing output don't
+        // block waiting for the background server to exit.
+        let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+        if devnull >= 0 {
+          libc::dup2(devnull, 0);
+          libc::dup2(devnull, 1);
+          libc::dup2(devnull, 2);
+          if devnull > 2 {
+            libc::close(devnull);
+          }
+        }
         if let Err(e) = prepared_copy.serve() {
           log::debug!("background clipboard service ended: {e}");
         }
