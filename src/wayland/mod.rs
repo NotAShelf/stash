@@ -1,6 +1,11 @@
 use std::{
   collections::HashMap,
-  sync::{Arc, LazyLock, Mutex},
+  sync::{
+    Arc,
+    LazyLock,
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+  },
 };
 
 use arc_swap::ArcSwapOption;
@@ -22,13 +27,35 @@ static FOCUSED_APP: ArcSwapOption<String> = ArcSwapOption::const_empty();
 static TOPLEVEL_APPS: LazyLock<Mutex<HashMap<ObjectId, String>>> =
   LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static WAYLAND_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
+
+// Clears WAYLAND_THREAD_RUNNING when the event-loop thread exits (including
+// on panic) so a later call can retry.
+struct RunningGuard;
+
+impl Drop for RunningGuard {
+  fn drop(&mut self) {
+    WAYLAND_THREAD_RUNNING.store(false, Ordering::SeqCst);
+  }
+}
+
 /// Initialize Wayland state for window management in a background thread
 pub fn init_wayland_state() {
-  std::thread::spawn(|| {
-    if let Err(e) = run_wayland_event_loop() {
-      debug!("wayland event loop error: {e}");
-    }
-  });
+  if WAYLAND_THREAD_RUNNING.swap(true, Ordering::SeqCst) {
+    return;
+  }
+  let spawned = std::thread::Builder::new()
+    .name("stash-wayland-state".to_string())
+    .spawn(|| {
+      let _guard = RunningGuard;
+      if let Err(e) = run_wayland_event_loop() {
+        debug!("wayland event loop error: {e}");
+      }
+    });
+  if let Err(e) = spawned {
+    WAYLAND_THREAD_RUNNING.store(false, Ordering::SeqCst);
+    debug!("failed to spawn wayland state thread: {e}");
+  }
 }
 
 /// Get the currently focused window application name using Wayland protocols
@@ -147,7 +174,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for AppState {
         // Check if this toplevel is activated (focused)
         let states: Vec<u8> = toplevel_state;
         // Check for activated state (value 2 in the enum)
-        if states.chunks_exact(4).any(|chunk| {
+        if states.as_chunks::<4>().0.iter().any(|chunk| {
           u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) == 2
         }) {
           debug!("toplevel activated");
