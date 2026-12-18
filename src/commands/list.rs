@@ -746,7 +746,11 @@ impl SqliteClipboardDb {
                     }
                     let opts = Options::new();
                     let mime_type = match mime {
-                      Some(ref m) if m == "text/plain" => MimeType::Text,
+                      Some(ref m)
+                        if crate::mime::mime_base(m) == "text/plain" =>
+                      {
+                        MimeType::Text
+                      },
                       Some(ref m) => MimeType::Specific(m.clone().clone()),
                       None => MimeType::Autodetect,
                     };

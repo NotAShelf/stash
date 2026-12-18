@@ -25,6 +25,22 @@ use crate::hash::Fnv1aHasher;
 
 pub const DEFAULT_MAX_ENTRY_SIZE: usize = 5_000_000;
 
+// Matches textual or empty MIME labels across search, preview, delete, and v8.
+// Keeps X11 atoms exact and trims whitespace elsewhere to match `mime_base`.
+// Exact LIKE and `;` avoid matching prefixes like `application/jsonfoo`.
+const TEXTUAL_MIME_SQL: &str =
+  "(TRIM(mime, char(9, 10, 11, 12, 13, 32)) LIKE 'text/%' OR mime IN \
+   ('UTF8_STRING', 'STRING', 'TEXT') OR TRIM(mime, char(9, 10, 11, 12, 13, \
+   32)) = '' OR TRIM(mime, char(9, 10, 11, 12, 13, 32)) LIKE \
+   'application/json' OR TRIM(mime, char(9, 10, 11, 12, 13, 32)) LIKE \
+   'application/json;%' OR TRIM(mime, char(9, 10, 11, 12, 13, 32)) LIKE \
+   'application/json ;%')";
+
+// Skip age ciphertext in text search/delete so ASCII runs don't false-match.
+// Kept out of TEXTUAL_MIME_SQL so preview selection stays MIME-only.
+const NOT_ENCRYPTED_SQL: &str =
+  "contents NOT GLOB 'age-encryption.org/v1' || char(10) || '*'";
+
 /// Query builder helper for list operations.
 /// Centralizes WHERE clause and ORDER BY generation to avoid duplication.
 struct ListQueryBuilder {
@@ -61,10 +77,10 @@ impl ListQueryBuilder {
   }
 
   fn where_clause(&self) -> String {
-    let mut conditions = Vec::new();
+    let mut conditions: Vec<String> = Vec::new();
 
     if !self.include_expired {
-      conditions.push("(is_expired IS NULL OR is_expired = 0)");
+      conditions.push("(is_expired IS NULL OR is_expired = 0)".to_string());
     }
 
     if self.search_pattern.is_some() {
@@ -74,14 +90,11 @@ impl ListQueryBuilder {
       // avoids spurious matches against binary bytes that happen to contain
       // the ASCII pattern.
       //
-      // NOTE: with encryption enabled `contents` is ciphertext, so this LIKE
-      // cannot match plaintext for encrypted entries. Content search over
-      // encrypted history needs a separate design (e.g. a plaintext FTS index)
-      // and is intentionally out of scope here.
-      conditions.push(
-        "((mime LIKE 'text/%' OR mime = 'application/json') AND \
-         LOWER(CAST(contents AS TEXT)) LIKE LOWER(?1) ESCAPE '!')",
-      );
+      // Searching encrypted history would need a separate plaintext index.
+      conditions.push(format!(
+        "({TEXTUAL_MIME_SQL} AND {NOT_ENCRYPTED_SQL} AND LOWER(CAST(contents \
+         AS TEXT)) LIKE LOWER(?1) ESCAPE '!')"
+      ));
     }
 
     if conditions.is_empty() {
@@ -129,9 +142,9 @@ impl ListQueryBuilder {
     let pagination = self.pagination_clause();
 
     format!(
-      "SELECT id, mime, LENGTH(contents), CASE WHEN mime IS NULL OR mime LIKE \
-       'text/%' OR mime = 'application/json' THEN contents ELSE NULL END FROM \
-       clipboard {where_clause} {order_clause} {pagination}"
+      "SELECT id, mime, LENGTH(contents), CASE WHEN mime IS NULL OR \
+       {TEXTUAL_MIME_SQL} THEN contents ELSE NULL END FROM clipboard \
+       {where_clause} {order_clause} {pagination}"
     )
     .trim()
     .to_string()
@@ -202,6 +215,8 @@ pub enum StashError {
   #[cfg(feature = "encryption")]
   #[error("decryption error: {0}")]
   Decryption(Box<str>),
+  #[error("failed to store entry: filtered by sensitive regex")]
+  FilteredBySensitiveRegex,
   #[error("entry excluded by password manager hint")]
   SensitiveMimeHint,
 }
@@ -267,8 +282,8 @@ pub trait ClipboardDb {
   /// * `excluded_apps` - List of app names to exclude
   /// * `min_size` - Minimum content size (None for no minimum)
   /// * `max_size` - Maximum content size
-  /// * `content_hash` - Optional pre-computed content hash (avoids re-hashing)
-  /// * `mime_types` - Optional list of all MIME types offered (for persistence)
+  /// * `content_hash` - Optional normalized hash (recomputed if changed)
+  /// * `mime_types` - Optional list of all offered MIME types
   #[expect(
     clippy::too_many_arguments,
     reason = "store options mirror CLI and watch inputs"
@@ -316,6 +331,9 @@ pub struct Entry {
   pub mime:     Option<String>,
 }
 
+/// `(normalized_content_hash, expires_at)` for an entry, if present.
+pub type ExpiryState = Option<(Option<u64>, Option<f64>)>;
+
 impl fmt::Display for Entry {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let preview = preview_entry(&self.contents, self.mime.as_deref(), 100);
@@ -338,6 +356,13 @@ impl SqliteClipboardDb {
       .map_err(|e| {
         StashError::Store(
           format!("failed to set journal_mode pragma: {e}").into(),
+        )
+      })?;
+    conn
+      .pragma_update(None, "busy_timeout", 5000i64)
+      .map_err(|e| {
+        StashError::Store(
+          format!("failed to set busy_timeout pragma: {e}").into(),
         )
       })?;
     conn
@@ -487,6 +512,67 @@ impl SqliteClipboardDb {
         .map_err(migration_err)?;
     }
 
+    if schema_version < 8 {
+      // Convert pre-v8 second stamps to ms. 1e11 is past 5138 in seconds and
+      // in 1973 in ms, so existing ms values are left alone.
+      tx.execute(
+        "UPDATE clipboard SET last_accessed = last_accessed * 1000 WHERE \
+         last_accessed IS NOT NULL AND last_accessed < 100000000000",
+        [],
+      )
+      .map_err(migration_err)?;
+      // Fetch IDs first and rewrite one row at a time to avoid loading all
+      // blobs. Rewriting bytes (not just hashes) keeps SQL search working on
+      // old X11/UTF-16 rows and repairs raw-byte hashes from schema v2.
+      let mut stmt = tx
+        .prepare(&format!(
+          "SELECT id FROM clipboard WHERE content_hash IS NULL OR mime IS \
+           NULL OR {TEXTUAL_MIME_SQL}"
+        ))
+        .map_err(migration_err)?;
+      let ids: Vec<i64> = stmt
+        .query_map([], |row| row.get(0))
+        .map_err(migration_err)?
+        .collect::<Result<_, _>>()
+        .map_err(migration_err)?;
+      drop(stmt);
+      for id in ids {
+        let row: Option<(Vec<u8>, Option<String>, Option<i64>)> = tx
+          .query_row(
+            "SELECT contents, mime, content_hash FROM clipboard WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+          )
+          .optional()
+          .map_err(migration_err)?;
+        let Some((contents, mime, existing_hash)) = row else {
+          continue;
+        };
+        // Skip age rows to avoid running the KDF per entry during migration.
+        // Check the header directly so --no-default-features builds skip too.
+        if contents.starts_with(b"age-encryption.org/v1\n") {
+          continue;
+        }
+        let (normalized_mime, normalized) =
+          normalize_stored_entry(mime.as_deref(), &contents);
+        let hash = fnv_hash(&normalized);
+        if normalized == contents
+          && normalized_mime == mime
+          && existing_hash == Some(hash)
+        {
+          continue;
+        }
+        tx.execute(
+          "UPDATE clipboard SET contents = ?1, mime = ?2, content_hash = ?3 \
+           WHERE id = ?4",
+          params![normalized, normalized_mime, hash, id],
+        )
+        .map_err(migration_err)?;
+      }
+      tx.pragma_update(None, "user_version", 8i64)
+        .map_err(migration_err)?;
+    }
+
     tx.commit().map_err(|e| {
       StashError::Store(
         format!("failed to commit migration transaction: {e}").into(),
@@ -514,6 +600,32 @@ fn column_exists(conn: &Connection, column: &str) -> bool {
 /// Convert a rusqlite error into [`StashError::Store`].
 fn migration_err(e: rusqlite::Error) -> StashError {
   StashError::Store(e.to_string().into())
+}
+
+/// FNV-1a hash of `data`, as stored in the `content_hash` column.
+pub(crate) fn fnv_hash(data: &[u8]) -> i64 {
+  let mut hasher = Fnv1aHasher::new();
+  hasher.write(data);
+  #[expect(
+    clippy::cast_possible_wrap,
+    reason = "stored hash preserves the u64 bit pattern in sqlite"
+  )]
+  let hash = hasher.finish() as i64;
+  hash
+}
+
+/// Normalize an entry, detecting MIME when the label is empty or missing.
+fn normalize_stored_entry(
+  mime: Option<&str>,
+  data: &[u8],
+) -> (Option<String>, Vec<u8>) {
+  match mime.filter(|m| !m.trim().is_empty()) {
+    Some(m) => {
+      let (mime, bytes) = crate::mime::normalize_text_payload(m, data);
+      (Some(mime), bytes)
+    },
+    None => crate::mime::normalize_unlabeled_payload(data),
+  }
 }
 
 impl SqliteClipboardDb {
@@ -555,11 +667,15 @@ impl SqliteClipboardDb {
           continue;
         },
       };
-      let contents_str = match mime.as_deref() {
-        Some(m) if m.starts_with("text/") || m == "application/json" => {
-          String::from_utf8_lossy(&plaintext).into_owned()
-        },
-        _ => base64::prelude::BASE64_STANDARD.encode(&plaintext),
+      // Normalize encrypted or unmigrated legacy rows on read.
+      let (mime, plaintext) =
+        normalize_stored_entry(mime.as_deref(), &plaintext);
+      let is_textual =
+        mime.as_deref().is_some_and(crate::mime::is_textual_mime);
+      let contents_str = if is_textual {
+        String::from_utf8_lossy(&plaintext).into_owned()
+      } else {
+        base64::prelude::BASE64_STANDARD.encode(&plaintext)
       };
       entries.push(serde_json::json!({
           "id": id,
@@ -591,6 +707,15 @@ impl ClipboardDb for SqliteClipboardDb {
       return Err(StashError::EmptyOrTooLarge);
     }
 
+    // Normalize first so size and whitespace checks apply to stored bytes.
+    let (mime, normalized_buf) = normalize_stored_entry(selected_mime, &buf);
+    let normalized = mime.as_deref() != selected_mime || normalized_buf != buf;
+    buf = normalized_buf;
+
+    if buf.is_empty() {
+      return Err(StashError::EmptyOrTooLarge);
+    }
+
     let size = buf.len();
 
     if let Some(min) = min_size
@@ -607,21 +732,12 @@ impl ClipboardDb for SqliteClipboardDb {
       return Err(StashError::AllWhitespace);
     }
 
-    // Use pre-computed hash if provided, otherwise calculate it
-    let content_hash = content_hash.unwrap_or_else(|| {
-      let mut hasher = Fnv1aHasher::new();
-      hasher.write(&buf);
-      #[expect(
-        clippy::cast_possible_wrap,
-        reason = "stored hash preserves the u64 bit pattern in sqlite"
-      )]
-      let hash = hasher.finish() as i64;
-      hash
-    });
-
-    let mime = selected_mime
-      .map(str::to_owned)
-      .or_else(|| crate::mime::detect_mime(&buf));
+    // Recompute if normalization changed the payload or label
+    let content_hash = if normalized {
+      fnv_hash(&buf)
+    } else {
+      content_hash.unwrap_or_else(|| fnv_hash(&buf))
+    };
 
     // Try to load regex from systemd credential file, then env var
     let regex = load_sensitive_regex();
@@ -631,7 +747,7 @@ impl ClipboardDb for SqliteClipboardDb {
         && re.is_match(s)
       {
         warn!("clipboard entry matches sensitive regex, skipping store");
-        return Err(StashError::Store("filtered by sensitive regex".into()));
+        return Err(StashError::FilteredBySensitiveRegex);
       }
     }
 
@@ -666,6 +782,7 @@ impl ClipboardDb for SqliteClipboardDb {
     // stay valid. Only genuinely new content falls through to an INSERT.
     if let Some(id) = self.refresh_duplicate(
       content_hash,
+      &buf,
       max_dedupe_search,
       mime_types_json.as_deref(),
       mime.as_deref(),
@@ -684,7 +801,7 @@ impl ClipboardDb for SqliteClipboardDb {
           contents_to_store,
           mime,
           content_hash,
-          Self::now() as i64,
+          self.next_access_stamp(),
           mime_types_json
         ],
       )
@@ -818,7 +935,7 @@ impl ClipboardDb for SqliteClipboardDb {
     };
     let id: i64 = extract_id(&input_str)
       .map_err(|e| StashError::DecodeExtractId(e.into()))?;
-    let (contents, _mime): (Vec<u8>, Option<String>) = self
+    let (contents, mime): (Vec<u8>, Option<String>) = self
       .conn
       .query_row(
         "SELECT contents, mime FROM clipboard WHERE id = ?1",
@@ -827,6 +944,7 @@ impl ClipboardDb for SqliteClipboardDb {
       )
       .map_err(|e| StashError::DecodeGet(e.to_string().into()))?;
     let plaintext = EntryEncoding::classify(contents).decode()?;
+    let plaintext = normalize_stored_entry(mime.as_deref(), &plaintext).1;
     out
       .write_all(&plaintext)
       .map_err(|e| StashError::DecodeWrite(e.to_string().into()))?;
@@ -846,10 +964,11 @@ impl ClipboardDb for SqliteClipboardDb {
     let pattern = format!("%{escaped}%");
     let mut stmt = self
       .conn
-      .prepare(
-        "SELECT id FROM clipboard WHERE LOWER(CAST(contents AS TEXT)) LIKE \
-         LOWER(?1) ESCAPE '!'",
-      )
+      .prepare(&format!(
+        "SELECT id FROM clipboard WHERE {TEXTUAL_MIME_SQL} AND \
+         {NOT_ENCRYPTED_SQL} AND LOWER(CAST(contents AS TEXT)) LIKE LOWER(?1) \
+         ESCAPE '!'"
+      ))
       .map_err(|e| StashError::QueryDelete(e.to_string().into()))?;
     let mut rows = stmt
       .query([pattern])
@@ -913,16 +1032,18 @@ impl ClipboardDb for SqliteClipboardDb {
       )
       .map_err(|e| StashError::DecodeGet(e.to_string().into()))?;
 
+    let plaintext = EntryEncoding::classify(contents).decode()?;
+    let (mime, plaintext) = normalize_stored_entry(mime.as_deref(), &plaintext);
+
+    // Bump last_accessed only after decode succeeds.
     self
       .conn
       .execute(
-        "UPDATE clipboard SET last_accessed = CAST(strftime('%s', 'now') AS \
-         INTEGER) WHERE id = ?1",
-        params![id],
+        "UPDATE clipboard SET last_accessed = ?2 WHERE id = ?1",
+        params![id, self.next_access_stamp()],
       )
       .map_err(|e| StashError::Store(e.to_string().into()))?;
 
-    let plaintext = EntryEncoding::classify(contents).decode()?;
     Ok((id, plaintext, mime))
   }
 }
@@ -930,7 +1051,7 @@ impl ClipboardDb for SqliteClipboardDb {
 impl SqliteClipboardDb {
   /// Handle a store of content whose hash already exists as a re-copy.
   ///
-  /// Refreshes the most recent existing entry sharing `content_hash` in place
+  /// Refreshes the highest-id existing entry sharing `content_hash` in place
   /// (bumping `last_accessed` so it sorts to the top, and refreshing
   /// `mime_types` when provided), collapses any older duplicates into it, and
   /// returns the kept id. Returns `None` when no entry with this hash exists,
@@ -942,6 +1063,7 @@ impl SqliteClipboardDb {
   fn refresh_duplicate(
     &self,
     content_hash: i64,
+    contents: &[u8],
     max: u64,
     mime_types_json: Option<&str>,
     mime: Option<&str>,
@@ -949,40 +1071,74 @@ impl SqliteClipboardDb {
     let mut stmt = self
       .conn
       .prepare(
-        "SELECT id FROM clipboard WHERE content_hash = ?1 ORDER BY id DESC \
-         LIMIT ?2",
+        "SELECT id, contents, mime FROM clipboard WHERE content_hash = ?1 \
+         ORDER BY id DESC LIMIT ?2",
       )
       .map_err(|e| StashError::DeduplicationRead(e.to_string().into()))?;
-    let ids: Vec<i64> = stmt
+    let candidates: Vec<(i64, Vec<u8>, Option<String>)> = stmt
       .query_map(
         params![content_hash, i64::try_from(max).unwrap_or(i64::MAX)],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
       )
       .map_err(|e| StashError::DeduplicationRead(e.to_string().into()))?
       .collect::<Result<_, _>>()
       .map_err(|e| StashError::DeduplicationDecode(e.to_string().into()))?;
     drop(stmt);
 
-    let Some((&keep_id, older)) = ids.split_first() else {
+    // Match normalized bytes and base MIME so charset variants dedupe together
+    // while text/plain and text/uri-list stay separate.
+    let new_base = crate::mime::mime_base(mime.unwrap_or(""));
+    let mut verified: Vec<(i64, bool)> = Vec::new();
+    for (id, stored, stored_mime) in candidates {
+      let Ok(plaintext) = EntryEncoding::classify(stored).decode() else {
+        continue;
+      };
+      let (candidate_mime, candidate_bytes) =
+        normalize_stored_entry(stored_mime.as_deref(), &plaintext);
+      let candidate_mime = candidate_mime.unwrap_or_default();
+      if candidate_bytes == contents
+        && crate::mime::mime_base(&candidate_mime) == new_base
+      {
+        verified.push((id, plaintext != candidate_bytes));
+      }
+    }
+    let Some((&(keep_id, keep_needs_rewrite), older)) = verified.split_first()
+    else {
       return Ok(None);
     };
 
-    // Collapse any older duplicates into the kept (newest) entry.
-    for &id in older {
+    // Encode before deleting duplicates so errors leave the table intact.
+    // Legacy rows need their bytes rewritten along with the new MIME label.
+    let rewritten_contents = if keep_needs_rewrite {
+      Some(EntryEncoding::encode(contents)?.into_raw())
+    } else {
+      None
+    };
+    let rewritten_hash = rewritten_contents.as_ref().map(|_| content_hash);
+
+    for &(id, _) in older {
       self
         .conn
         .execute("DELETE FROM clipboard WHERE id = ?1", params![id])
         .map_err(|e| StashError::DeduplicationRemove(e.to_string().into()))?;
     }
 
-    // Move the kept entry to the top; refresh MIME metadata only when the new
-    // store provides it (COALESCE preserves the prior value otherwise).
+    // Clear prior expiry on re-copy (watch sets a new TTL if configured).
     self
       .conn
       .execute(
         "UPDATE clipboard SET last_accessed = ?2, mime_types = COALESCE(?3, \
-         mime_types), mime = COALESCE(?4, mime) WHERE id = ?1",
-        params![keep_id, Self::now() as i64, mime_types_json, mime],
+         mime_types), mime = COALESCE(?4, mime), contents = COALESCE(?5, \
+         contents), content_hash = COALESCE(?6, content_hash), is_expired = \
+         0, expires_at = NULL WHERE id = ?1",
+        params![
+          keep_id,
+          self.next_access_stamp(),
+          mime_types_json,
+          mime,
+          rewritten_contents,
+          rewritten_hash
+        ],
       )
       .map_err(|e| StashError::Store(e.to_string().into()))?;
 
@@ -1093,6 +1249,34 @@ impl SqliteClipboardDb {
     Ok(window)
   }
 
+  pub fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map_or(0, |duration| {
+        i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+      })
+  }
+
+  fn next_access_stamp(&self) -> i64 {
+    let max: Option<i64> = match self.conn.query_row(
+      "SELECT last_accessed FROM clipboard ORDER BY COALESCE(last_accessed, \
+       0) DESC, id DESC LIMIT 1",
+      [],
+      |r| r.get(0),
+    ) {
+      Ok(value) => value,
+      Err(rusqlite::Error::QueryReturnedNoRows) => None,
+      Err(e) => {
+        warn!("failed to read latest access stamp: {e}");
+        None
+      },
+    };
+    match max {
+      Some(max) => Self::now_millis().max(max.saturating_add(1)),
+      None => Self::now_millis(),
+    }
+  }
+
   /// Get current Unix timestamp with sub-second precision
   pub fn now() -> f64 {
     std::time::SystemTime::now()
@@ -1124,6 +1308,28 @@ impl SqliteClipboardDb {
       .map_err(|e| StashError::Trim(e.to_string().into()))
   }
 
+  /// Returns `(normalized_hash, expires_at)`, or `None` if missing.
+  /// Recomputes the hash from normalized plaintext (`None` if undecodable).
+  pub fn expiry_state(&self, id: i64) -> Result<ExpiryState, StashError> {
+    let row: Option<(Vec<u8>, Option<String>, Option<f64>)> = self
+      .conn
+      .query_row(
+        "SELECT contents, mime, expires_at FROM clipboard WHERE id = ?1",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+      )
+      .optional()
+      .map_err(|e| StashError::ListDecode(e.to_string().into()))?;
+    let Some((contents, mime, expires_at)) = row else {
+      return Ok(None);
+    };
+    let hash = EntryEncoding::classify(contents).decode().ok().map(|p| {
+      let normalized = normalize_stored_entry(mime.as_deref(), &p).1;
+      fnv_hash(&normalized) as u64
+    });
+    Ok(Some((hash, expires_at)))
+  }
+
   /// Set expiration timestamp for an entry
   pub fn set_expiration(
     &self,
@@ -1133,7 +1339,7 @@ impl SqliteClipboardDb {
     self
       .conn
       .execute(
-        "UPDATE clipboard SET expires_at = ?2 WHERE id = ?1",
+        "UPDATE clipboard SET expires_at = ?2, is_expired = 0 WHERE id = ?1",
         params![id, expires_at],
       )
       .map_err(|e| StashError::Store(e.to_string().into()))?;
@@ -1366,12 +1572,29 @@ pub fn extract_id(input: &str) -> Result<i64, &'static str> {
 }
 
 pub fn preview_entry(data: &[u8], mime: Option<&str>, width: u32) -> String {
+  let mime = mime.filter(|m| !m.trim().is_empty());
+  if mime.is_none() {
+    let (detected_mime, normalized) =
+      crate::mime::normalize_unlabeled_payload(data);
+    // Leave unchanged data to the binary sniffer below (e.g. PDF magic).
+    if normalized != data
+      && let Some(detected_mime) = detected_mime
+    {
+      return preview_entry(&normalized, Some(&detected_mime), width);
+    }
+  }
   if let Some(mime) = mime {
-    if mime.starts_with("image/") {
+    let base = crate::mime::mime_base(mime);
+    if base.starts_with("image/") {
       return format!("[[ binary data {} {} ]]", size_str(data.len()), mime);
-    } else if mime == "application/json" || mime.starts_with("text/") {
-      let Ok(s) = str::from_utf8(data) else {
-        return format!("[[ invalid UTF-8 {} ]]", size_str(data.len()));
+    } else if crate::mime::is_textual_mime(mime) {
+      // Match decode/copy output for unmigrated legacy rows.
+      let (_, normalized) = crate::mime::normalize_text_payload(mime, data);
+      let s = match str::from_utf8(&normalized) {
+        Ok(s) if !s.contains('\0') => s,
+        _ => {
+          return format!("[[ invalid UTF-8 {} ]]", size_str(data.len()));
+        },
       };
 
       let trimmed = s.trim();
@@ -1551,7 +1774,7 @@ mod tests {
 
     assert_eq!(
       get_schema_version(&db.conn).expect("Failed to get schema version"),
-      7
+      8
     );
 
     assert!(table_column_exists(&db.conn, "clipboard", "content_hash"));
@@ -1604,7 +1827,7 @@ mod tests {
     assert_eq!(
       get_schema_version(&db.conn)
         .expect("Failed to get version after migration"),
-      7
+      8
     );
 
     assert!(table_column_exists(&db.conn, "clipboard", "content_hash"));
@@ -1648,7 +1871,7 @@ mod tests {
     assert_eq!(
       get_schema_version(&db.conn)
         .expect("Failed to get version after migration"),
-      7
+      8
     );
 
     assert!(table_column_exists(&db.conn, "clipboard", "content_hash"));
@@ -1693,7 +1916,7 @@ mod tests {
     assert_eq!(
       get_schema_version(&db.conn)
         .expect("Failed to get version after migration"),
-      7
+      8
     );
 
     assert!(table_column_exists(&db.conn, "clipboard", "last_accessed"));
@@ -1731,7 +1954,7 @@ mod tests {
       get_schema_version(&db2.conn).expect("Failed to get version");
 
     assert_eq!(version_after_first, version_after_second);
-    assert_eq!(version_after_first, 7);
+    assert_eq!(version_after_first, 8);
   }
 
   #[test]
@@ -1927,6 +2150,88 @@ mod tests {
   }
 
   #[test]
+  fn test_search_agrees_with_preview_on_textual_mimes() {
+    let db = test_db();
+    for (contents, mime) in [
+      (
+        b"parameterized needle".as_slice(),
+        "application/json;charset=utf-8",
+      ),
+      (b"case variant needle".as_slice(), "Application/JSON"),
+      (
+        b"spaced needle".as_slice(),
+        "application/json ;charset=utf-8",
+      ),
+      (b"trailing needle".as_slice(), "application/json "),
+      (b"padded needle".as_slice(), " text/plain"),
+      (b"tabbed needle".as_slice(), "\ttext/plain"),
+      (b"lookalike needle".as_slice(), "application/jsonfoo"),
+    ] {
+      db.conn
+        .execute(
+          "INSERT INTO clipboard (contents, mime) VALUES (?1, ?2)",
+          params![contents, mime],
+        )
+        .expect("insert row");
+    }
+    assert_eq!(
+      db.count_entries(true, Some("needle")).expect("count"),
+      6,
+      "only the genuinely textual rows should match the SQL search"
+    );
+    let window = db
+      .fetch_entries_window(true, 0, 10, 100, Some("needle"), false)
+      .expect("window");
+    let previews: Vec<&str> = window
+      .iter()
+      .map(|(_, preview, _)| preview.as_str())
+      .collect();
+    assert!(previews.contains(&"parameterized needle"));
+    assert!(previews.contains(&"case variant needle"));
+    assert!(previews.contains(&"spaced needle"));
+    assert!(previews.contains(&"trailing needle"));
+    assert!(previews.contains(&"padded needle"));
+    assert!(previews.contains(&"tabbed needle"));
+    assert!(
+      preview_entry(b"lookalike needle", Some("application/jsonfoo"), 100)
+        .starts_with("[[ binary data")
+    );
+  }
+
+  #[test]
+  fn test_search_and_delete_skip_encrypted_rows() {
+    let db = test_db();
+    // Ciphertext can hold ASCII runs matching a query, so skip age rows.
+    db.conn
+      .execute(
+        "INSERT INTO clipboard (contents, mime) VALUES (?1, 'text/plain')",
+        params![
+          b"age-encryption.org/v1\n-> X25519 abc\n---\nneedle-in-ciphertext"
+            .as_slice()
+        ],
+      )
+      .expect("insert encrypted row");
+    db.conn
+      .execute(
+        "INSERT INTO clipboard (contents, mime) VALUES (?1, 'text/plain')",
+        params![b"needle in plain text".as_slice()],
+      )
+      .expect("insert plain row");
+
+    assert_eq!(
+      db.count_entries(true, Some("needle")).expect("count"),
+      1,
+      "only the plaintext row should match the SQL search"
+    );
+    assert_eq!(db.delete_query("needle").expect("delete"), 1);
+    let contents: Vec<u8> = db
+      .conn
+      .query_row("SELECT contents FROM clipboard", [], |row| row.get(0))
+      .expect("remaining row");
+    assert!(contents.starts_with(b"age-encryption.org/v1\n"));
+  }
+
+  #[test]
   fn test_ordering_index_present() {
     // The expression index backing the list ORDER BY must be created by the
     // schema migration; without it every window fetch falls back to a full
@@ -2033,6 +2338,563 @@ mod tests {
   }
 
   #[test]
+  fn test_dedupe_recopied_entry_moves_to_top() {
+    let db = test_db();
+    let store = |data: &[u8]| {
+      db.store_entry(
+        std::io::Cursor::new(data.to_vec()),
+        100,
+        1000,
+        None,
+        None,
+        DEFAULT_MAX_ENTRY_SIZE,
+        None,
+        None,
+        None,
+      )
+      .expect("store")
+    };
+    let id_a = store(b"alpha");
+    store(b"beta");
+    assert_eq!(store(b"alpha"), id_a);
+    let window = db
+      .fetch_entries_window(true, 0, 10, 100, None, false)
+      .expect("window");
+    assert_eq!(window[0].0, id_a);
+  }
+
+  #[test]
+  fn test_dedupe_resurrects_expired_entry() {
+    let db = test_db();
+    let store = |data: &[u8]| {
+      db.store_entry(
+        std::io::Cursor::new(data.to_vec()),
+        100,
+        1000,
+        None,
+        None,
+        DEFAULT_MAX_ENTRY_SIZE,
+        None,
+        None,
+        None,
+      )
+      .expect("store")
+    };
+    let id_a = store(b"alpha");
+    db.conn
+      .execute(
+        "UPDATE clipboard SET is_expired = 1, expires_at = 1.0 WHERE id = ?1",
+        params![id_a],
+      )
+      .expect("mark expired");
+
+    assert_eq!(store(b"alpha"), id_a);
+    let window = db
+      .fetch_entries_window(false, 0, 10, 100, None, false)
+      .expect("window");
+    assert_eq!(window[0].0, id_a);
+    let (is_expired, expires_at): (i64, Option<f64>) = db
+      .conn
+      .query_row(
+        "SELECT is_expired, expires_at FROM clipboard WHERE id = ?1",
+        params![id_a],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+      )
+      .expect("read expiration");
+    assert_eq!(is_expired, 0);
+    assert_eq!(expires_at, None);
+  }
+
+  #[test]
+  fn test_dedupe_rewrites_legacy_bytes_on_refresh() {
+    let hash_i64 = |data: &[u8]| {
+      let mut hasher = Fnv1aHasher::new();
+      hasher.write(data);
+      #[expect(
+        clippy::cast_possible_wrap,
+        reason = "stored hash preserves the u64 bit pattern in sqlite"
+      )]
+      let hash = hasher.finish() as i64;
+      hash
+    };
+    let utf16_cafe: Vec<u8> = "café"
+      .encode_utf16()
+      .flat_map(|u| u.to_le_bytes())
+      .collect();
+    let cases: Vec<(Vec<u8>, &str, &str, &str)> = vec![
+      (
+        b"caf\xe9".to_vec(),
+        "STRING",
+        "text/plain;charset=utf-8",
+        "café",
+      ),
+      (
+        utf16_cafe,
+        "text/plain;charset=UTF-16LE",
+        "text/plain;charset=utf-8",
+        "café",
+      ),
+    ];
+    for (raw, legacy_mime, modern_mime, text) in cases {
+      let db = test_db();
+      let normalized = text.as_bytes();
+      let normalized_hash = hash_i64(normalized);
+      db.conn
+        .execute(
+          "INSERT INTO clipboard (contents, mime, content_hash) VALUES (?1, \
+           ?2, ?3)",
+          params![raw, legacy_mime, normalized_hash],
+        )
+        .expect("insert legacy row");
+      let legacy_id = db.conn.last_insert_rowid();
+
+      let id = db
+        .store_entry(
+          std::io::Cursor::new(normalized.to_vec()),
+          100,
+          1000,
+          None,
+          None,
+          DEFAULT_MAX_ENTRY_SIZE,
+          None,
+          None,
+          Some(modern_mime),
+        )
+        .expect("store modern re-copy");
+      assert_eq!(id, legacy_id);
+
+      // Bytes must be rewritten too, not just relabeled as UTF-8.
+      let (contents, mime, hash): (Vec<u8>, Option<String>, Option<i64>) = db
+        .conn
+        .query_row(
+          "SELECT contents, mime, content_hash FROM clipboard WHERE id = ?1",
+          params![legacy_id],
+          |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read refreshed row");
+      assert_eq!(contents, normalized);
+      assert_eq!(mime.as_deref(), Some(modern_mime));
+      assert_eq!(hash, Some(normalized_hash));
+      let (_, copied, _) = db.copy_entry(legacy_id).expect("copy refreshed");
+      assert_eq!(copied, normalized);
+      let count: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM clipboard", [], |row| row.get(0))
+        .expect("count");
+      assert_eq!(count, 1);
+    }
+  }
+
+  #[test]
+  fn test_unlabeled_utf16_row_normalizes_on_read() {
+    let db = test_db();
+    let raw: Vec<u8> = "café"
+      .encode_utf16()
+      .flat_map(|u| u.to_le_bytes())
+      .collect();
+    let normalized_hash = {
+      let mut hasher = Fnv1aHasher::new();
+      hasher.write("café".as_bytes());
+      hasher.finish()
+    };
+    #[expect(
+      clippy::cast_possible_wrap,
+      reason = "stored hash preserves the u64 bit pattern in sqlite"
+    )]
+    let normalized_hash_i64 = normalized_hash as i64;
+    db.conn
+      .execute(
+        "INSERT INTO clipboard (contents, mime, content_hash, expires_at) \
+         VALUES (?1, NULL, ?2, 456.0)",
+        params![raw.clone(), normalized_hash_i64],
+      )
+      .expect("insert unlabeled UTF-16 row");
+    let id = db.conn.last_insert_rowid();
+
+    let (hash, expires_at) =
+      db.expiry_state(id).expect("state").expect("entry exists");
+    assert_eq!(hash, Some(normalized_hash));
+    assert_eq!(expires_at, Some(456.0));
+
+    let mut out: Vec<u8> = Vec::new();
+    db.decode_entry(std::io::empty(), &mut out, Some(id.to_string()))
+      .expect("decode unlabeled row");
+    assert_eq!(out, "café".as_bytes());
+    let (_, copied, mime) = db.copy_entry(id).expect("copy unlabeled row");
+    assert_eq!(copied, "café".as_bytes());
+    assert_eq!(mime.as_deref(), Some("text/plain"));
+    assert_eq!(preview_entry(&raw, None, 100), "café");
+
+    // Re-copying dedupes onto the unlabeled row and rewrites it.
+    let modern_id = db
+      .store_entry(
+        std::io::Cursor::new("café".as_bytes().to_vec()),
+        100,
+        1000,
+        None,
+        None,
+        DEFAULT_MAX_ENTRY_SIZE,
+        None,
+        None,
+        Some("text/plain;charset=utf-8"),
+      )
+      .expect("store modern re-copy");
+    assert_eq!(modern_id, id);
+    let (contents, mime): (Vec<u8>, Option<String>) = db
+      .conn
+      .query_row(
+        "SELECT contents, mime FROM clipboard WHERE id = ?1",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+      )
+      .expect("read refreshed row");
+    assert_eq!(contents, "café".as_bytes());
+    assert_eq!(mime.as_deref(), Some("text/plain;charset=utf-8"));
+  }
+
+  #[test]
+  fn test_empty_mime_row_normalizes_and_searches() {
+    let db = test_db();
+    let raw: Vec<u8> = "hello empty"
+      .encode_utf16()
+      .flat_map(|u| u.to_le_bytes())
+      .collect();
+    db.conn
+      .execute(
+        "INSERT INTO clipboard (contents, mime) VALUES (?1, '')",
+        params![raw.clone()],
+      )
+      .expect("insert empty-mime UTF-16 row");
+    assert_eq!(preview_entry(&raw, Some(""), 100), "hello empty");
+    let window = db
+      .fetch_entries_window(true, 0, 10, 100, None, false)
+      .expect("window");
+    assert_eq!(window.len(), 1);
+    assert_eq!(window[0].1, "hello empty");
+
+    // Search and delete match empty MIME labels.
+    db.conn
+      .execute(
+        "INSERT INTO clipboard (contents, mime) VALUES (?1, '')",
+        params![b"hello empty".as_slice()],
+      )
+      .expect("insert empty-mime UTF-8 row");
+    assert_eq!(
+      db.count_entries(true, Some("empty")).expect("count"),
+      1,
+      "only the UTF-8 row can match a raw SQL substring search"
+    );
+    assert_eq!(db.delete_query("empty").expect("delete"), 1);
+    let count: i64 = db
+      .conn
+      .query_row("SELECT COUNT(*) FROM clipboard", [], |row| row.get(0))
+      .expect("count");
+    assert_eq!(count, 1);
+  }
+
+  #[test]
+  fn test_store_unlabeled_binary_is_not_sniffed_as_utf16() {
+    let db = test_db();
+    // NUL-padded control bytes match the UTF-16 NUL pattern.
+    let controls: Vec<u8> = (1u16..=6).flat_map(|u| u.to_le_bytes()).collect();
+    let id = db
+      .store_entry(
+        std::io::Cursor::new(controls.clone()),
+        100,
+        1000,
+        None,
+        None,
+        DEFAULT_MAX_ENTRY_SIZE,
+        None,
+        None,
+        None,
+      )
+      .expect("store unlabeled binary");
+    let (contents, mime): (Vec<u8>, Option<String>) = db
+      .conn
+      .query_row(
+        "SELECT contents, mime FROM clipboard WHERE id = ?1",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+      )
+      .expect("read stored binary");
+    assert_eq!(contents, controls);
+    assert_eq!(mime, None);
+
+    // Genuine UTF-16 from stdin still transcodes.
+    let utf16le: Vec<u8> = "hello world"
+      .encode_utf16()
+      .flat_map(|u| u.to_le_bytes())
+      .collect();
+    let id = db
+      .store_entry(
+        std::io::Cursor::new(utf16le),
+        100,
+        1000,
+        None,
+        None,
+        DEFAULT_MAX_ENTRY_SIZE,
+        None,
+        None,
+        None,
+      )
+      .expect("store unlabeled UTF-16");
+    let (contents, mime): (Vec<u8>, Option<String>) = db
+      .conn
+      .query_row(
+        "SELECT contents, mime FROM clipboard WHERE id = ?1",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+      )
+      .expect("read stored text");
+    assert_eq!(contents, b"hello world");
+    assert_eq!(mime.as_deref(), Some("text/plain"));
+  }
+
+  #[test]
+  fn test_expiry_state_hashes_normalized_bytes() {
+    let db = test_db();
+    // Legacy STRING row carrying a hash of the raw Latin-1 bytes.
+    let raw = b"caf\xe9".to_vec();
+    let mut hasher = Fnv1aHasher::new();
+    hasher.write(&raw);
+    #[expect(
+      clippy::cast_possible_wrap,
+      reason = "stored hash preserves the u64 bit pattern in sqlite"
+    )]
+    let raw_hash = hasher.finish() as i64;
+    db.conn
+      .execute(
+        "INSERT INTO clipboard (contents, mime, content_hash, expires_at) \
+         VALUES (?1, 'STRING', ?2, 123.0)",
+        params![raw, raw_hash],
+      )
+      .expect("insert legacy row");
+    let id = db.conn.last_insert_rowid();
+
+    let (hash, expires_at) =
+      db.expiry_state(id).expect("state").expect("entry exists");
+    let mut hasher = Fnv1aHasher::new();
+    hasher.write("café".as_bytes());
+    assert_eq!(hash, Some(hasher.finish()));
+    assert_eq!(expires_at, Some(123.0));
+    assert_eq!(db.expiry_state(999999).expect("missing"), None);
+  }
+
+  #[test]
+  fn test_dedupe_distinguishes_mime() {
+    let db = test_db();
+    let data = b"https://example.com";
+    let mut plain_id = None;
+    for mime in ["text/plain", "text/uri-list"] {
+      let id = db
+        .store_entry(
+          std::io::Cursor::new(data.to_vec()),
+          100,
+          1000,
+          None,
+          None,
+          DEFAULT_MAX_ENTRY_SIZE,
+          None,
+          None,
+          Some(mime),
+        )
+        .expect("store");
+      if mime == "text/plain" {
+        plain_id = Some(id);
+      }
+    }
+    let count: i64 = db
+      .conn
+      .query_row("SELECT COUNT(*) FROM clipboard", [], |row| row.get(0))
+      .expect("count");
+    assert_eq!(count, 2);
+
+    // Charset variants share the same base MIME type and dedupe.
+    let id = db
+      .store_entry(
+        std::io::Cursor::new(data.to_vec()),
+        100,
+        1000,
+        None,
+        None,
+        DEFAULT_MAX_ENTRY_SIZE,
+        None,
+        None,
+        Some("text/plain;charset=utf-8"),
+      )
+      .expect("store charset variant");
+    assert_eq!(Some(id), plain_id);
+    let count: i64 = db
+      .conn
+      .query_row("SELECT COUNT(*) FROM clipboard", [], |row| row.get(0))
+      .expect("count");
+    assert_eq!(count, 2);
+  }
+
+  #[test]
+  fn test_migration_normalizes_legacy_rows() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let db_path = temp_dir.path().join("test_v8.db");
+    {
+      let conn = Connection::open(&db_path).expect("open");
+      conn
+        .execute_batch(
+          "CREATE TABLE clipboard (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+           contents BLOB NOT NULL, mime TEXT, content_hash INTEGER, \
+           last_accessed INTEGER, expires_at REAL, is_expired INTEGER DEFAULT \
+           0, mime_types TEXT); CREATE INDEX idx_clipboard_order ON \
+           clipboard(COALESCE(last_accessed, 0) DESC, id DESC); INSERT INTO \
+           clipboard (contents, mime) VALUES (x'6c6567616379', 'text/plain'), \
+           (x'636166e9', 'STRING');",
+        )
+        .expect("create v7 schema");
+      // Simulate a v7 row whose hash covers raw UTF-16 bytes.
+      let raw16: Vec<u8> = "sixteen"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+      let mut hasher = Fnv1aHasher::new();
+      hasher.write(&raw16);
+      #[expect(
+        clippy::cast_possible_wrap,
+        reason = "stored hash preserves the u64 bit pattern in sqlite"
+      )]
+      let raw_hash = hasher.finish() as i64;
+      conn
+        .execute(
+          "INSERT INTO clipboard (contents, mime, content_hash) VALUES (?1, \
+           'text/plain;charset=UTF-16LE', ?2)",
+          params![raw16, raw_hash],
+        )
+        .expect("insert v7 row with raw hash");
+      conn
+        .execute(
+          "UPDATE clipboard SET last_accessed = 1700000000 WHERE id = 1",
+          [],
+        )
+        .expect("set pre-v8 access stamp");
+      conn
+        .pragma_update(None, "user_version", 7i64)
+        .expect("set version");
+    }
+    let conn = Connection::open(&db_path).expect("open");
+    let db = SqliteClipboardDb::new(conn, db_path).expect("migrate");
+    assert_eq!(get_schema_version(&db.conn).expect("version"), 8);
+    let hash: Option<i64> = db
+      .conn
+      .query_row("SELECT content_hash FROM clipboard WHERE id = 1", [], |r| {
+        r.get(0)
+      })
+      .expect("hash");
+    assert!(hash.is_some());
+    let migrated_stamp: i64 = db
+      .conn
+      .query_row(
+        "SELECT last_accessed FROM clipboard WHERE id = 1",
+        [],
+        |r| r.get(0),
+      )
+      .expect("stamp");
+    assert_eq!(migrated_stamp, 1_700_000_000_000);
+    let (contents, mime): (Vec<u8>, Option<String>) = db
+      .conn
+      .query_row(
+        "SELECT contents, mime FROM clipboard WHERE id = 2",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+      )
+      .expect("read migrated STRING row");
+    assert_eq!(contents, "café".as_bytes());
+    assert_eq!(mime.as_deref(), Some("text/plain;charset=utf-8"));
+    assert_eq!(
+      db.count_entries(true, Some("sixteen")).expect("count"),
+      1,
+      "rewritten UTF-16 row should be found by SQL search"
+    );
+    assert_eq!(
+      db.count_entries(true, Some("café")).expect("count"),
+      1,
+      "rewritten Latin-1 row should be found by SQL search"
+    );
+    let id = db
+      .store_entry(
+        std::io::Cursor::new(b"legacy".to_vec()),
+        100,
+        1000,
+        None,
+        None,
+        DEFAULT_MAX_ENTRY_SIZE,
+        None,
+        None,
+        None,
+      )
+      .expect("store duplicate of legacy row");
+    assert_eq!(id, 1);
+
+    // Modern STRING store dedupes onto the migrated row.
+    let id = db
+      .store_entry(
+        std::io::Cursor::new(b"caf\xe9".to_vec()),
+        100,
+        1000,
+        None,
+        None,
+        DEFAULT_MAX_ENTRY_SIZE,
+        None,
+        None,
+        Some("STRING"),
+      )
+      .expect("store duplicate of legacy STRING row");
+    assert_eq!(id, 2);
+
+    // Repaired UTF-16 hash lets the UTF-8 re-copy dedupe onto row 3.
+    let mut hasher = Fnv1aHasher::new();
+    hasher.write(b"sixteen");
+    #[expect(
+      clippy::cast_possible_wrap,
+      reason = "stored hash preserves the u64 bit pattern in sqlite"
+    )]
+    let normalized_hash = hasher.finish() as i64;
+    let migrated_hash: Option<i64> = db
+      .conn
+      .query_row("SELECT content_hash FROM clipboard WHERE id = 3", [], |r| {
+        r.get(0)
+      })
+      .expect("migrated hash");
+    assert_eq!(migrated_hash, Some(normalized_hash));
+    let id = db
+      .store_entry(
+        std::io::Cursor::new(b"sixteen".to_vec()),
+        100,
+        1000,
+        None,
+        None,
+        DEFAULT_MAX_ENTRY_SIZE,
+        None,
+        None,
+        Some("text/plain;charset=utf-8"),
+      )
+      .expect("store duplicate of legacy UTF-16 row");
+    assert_eq!(id, 3);
+    let (contents, mime): (Vec<u8>, Option<String>) = db
+      .conn
+      .query_row(
+        "SELECT contents, mime FROM clipboard WHERE id = 3",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+      )
+      .expect("read migrated row");
+    assert_eq!(contents, b"sixteen");
+    assert_eq!(mime.as_deref(), Some("text/plain;charset=utf-8"));
+    let count: i64 = db
+      .conn
+      .query_row("SELECT COUNT(*) FROM clipboard", [], |row| row.get(0))
+      .expect("count");
+    assert_eq!(count, 3);
+  }
+
+  #[test]
   fn test_trim_excess_entries() {
     let db = test_db();
     for i in 0..5 {
@@ -2109,6 +2971,56 @@ mod tests {
       None,
     );
     assert!(matches!(result, Err(StashError::TooLarge(5000000))));
+  }
+
+  #[test]
+  fn test_store_limits_apply_after_normalization() {
+    let db = test_db();
+    let utf16le = |s: &str| -> Vec<u8> {
+      s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+    };
+
+    // Whitespace UTF-16 only fails after transcoding removes the NULs.
+    let result = db.store_entry(
+      std::io::Cursor::new(utf16le("    ")),
+      100,
+      1000,
+      None,
+      None,
+      DEFAULT_MAX_ENTRY_SIZE,
+      None,
+      None,
+      Some("text/plain"),
+    );
+    assert!(matches!(result, Err(StashError::AllWhitespace)));
+
+    // Fits within max_size once transcoded to UTF-8.
+    db.store_entry(
+      std::io::Cursor::new(utf16le("hello")),
+      100,
+      1000,
+      None,
+      None,
+      5,
+      None,
+      None,
+      Some("text/plain"),
+    )
+    .expect("normalized size fits");
+
+    // Grows to 5 UTF-8 bytes ("café"), exceeding the 4-byte limit.
+    let result = db.store_entry(
+      std::io::Cursor::new(b"caf\xe9".to_vec()),
+      100,
+      1000,
+      None,
+      None,
+      4,
+      None,
+      None,
+      Some("STRING"),
+    );
+    assert!(matches!(result, Err(StashError::TooLarge(4))));
   }
 
   #[test]
@@ -2224,10 +3136,46 @@ mod tests {
   }
 
   #[test]
+  fn test_preview_entry_x11_text() {
+    assert_eq!(preview_entry(b"hi", Some("UTF8_STRING"), 100), "hi");
+    assert_eq!(preview_entry(b"caf\xe9", Some("STRING"), 100), "café");
+    assert_eq!(preview_entry(b"caf\xe9", Some("TEXT"), 100), "café");
+  }
+
+  #[test]
+  fn test_preview_entry_legacy_utf16() {
+    let data: Vec<u8> = "hello"
+      .encode_utf16()
+      .flat_map(|u| u.to_le_bytes())
+      .collect();
+    assert_eq!(preview_entry(&data, Some("text/html"), 100), "hello");
+  }
+
+  #[test]
+  fn test_decode_entry_x11_string_transcodes() {
+    let db = test_db();
+    db.conn
+      .execute(
+        "INSERT INTO clipboard (contents, mime) VALUES (?1, 'STRING')",
+        params![b"caf\xe9".as_slice()],
+      )
+      .expect("insert legacy STRING row");
+    let id = db.conn.last_insert_rowid();
+    let mut out: Vec<u8> = Vec::new();
+    db.decode_entry(std::io::empty(), &mut out, Some(id.to_string()))
+      .expect("decode STRING row");
+    assert_eq!(out, "café".as_bytes());
+  }
+
+  #[test]
   fn test_preview_entry_text() {
     let data = b"Hello, world!";
     let preview = preview_entry(data, Some("text/plain"), 100);
     assert_eq!(preview, "Hello, world!");
+    assert_eq!(
+      preview_entry(b"{\"a\":1}", Some("application/json;charset=utf-8"), 100),
+      "{\"a\":1}"
+    );
   }
 
   #[test]
@@ -2426,7 +3374,7 @@ mod tests {
 
     // If we got here without deadlocks or panics, the caching logic works
     // The actual env var change detection is verified by the implementation:
-    // - Preivously CHECKED atomic prevented re-checking
+    // - Previously a CHECKED atomic prevented re-checking
     // - Now we check env vars every call, only caches compiled Regex objects
   }
 
@@ -2477,7 +3425,7 @@ mod tests {
       .expect("set version");
 
     let db = SqliteClipboardDb::new(conn, db_path).expect("migrate");
-    assert_eq!(get_schema_version(&db.conn).expect("version"), 7);
+    assert_eq!(get_schema_version(&db.conn).expect("version"), 8);
     assert!(table_column_exists(&db.conn, "clipboard", "expires_at"));
     assert!(table_column_exists(&db.conn, "clipboard", "is_expired"));
     assert!(table_column_exists(&db.conn, "clipboard", "mime_types"));
@@ -2512,7 +3460,7 @@ mod tests {
       .expect("set version");
 
     let db = SqliteClipboardDb::new(conn, db_path).expect("migrate");
-    assert_eq!(get_schema_version(&db.conn).expect("version"), 7);
+    assert_eq!(get_schema_version(&db.conn).expect("version"), 8);
     assert!(table_column_exists(&db.conn, "clipboard", "is_expired"));
     assert!(table_column_exists(&db.conn, "clipboard", "mime_types"));
     let count: i64 = db
@@ -2547,7 +3495,7 @@ mod tests {
       .expect("set version");
 
     let db = SqliteClipboardDb::new(conn, db_path).expect("migrate");
-    assert_eq!(get_schema_version(&db.conn).expect("version"), 7);
+    assert_eq!(get_schema_version(&db.conn).expect("version"), 8);
     assert!(table_column_exists(&db.conn, "clipboard", "mime_types"));
   }
 
@@ -2671,7 +3619,10 @@ mod tests {
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
       )
       .expect("query");
-    assert!(hash.is_none(), "content_hash must be NULL for pre-v2 entry");
+    assert!(
+      hash.is_some(),
+      "content_hash must be backfilled for pre-v2 entry"
+    );
     assert!(
       accessed.is_none(),
       "last_accessed must be NULL for pre-v3 entry"
@@ -2679,6 +3630,22 @@ mod tests {
     assert!(
       expires.is_none(),
       "expires_at must be NULL for pre-v4 entry"
+    );
+  }
+
+  #[test]
+  fn test_preview_entry_mime_checks_are_case_insensitive() {
+    assert_eq!(
+      preview_entry(b"{\"a\":1}", Some("Application/JSON; Charset=UTF-8"), 100),
+      "{\"a\":1}"
+    );
+    assert!(
+      preview_entry("hello world".as_bytes(), Some("IMAGE/PNG"), 100)
+        .contains("IMAGE/PNG")
+    );
+    assert_eq!(
+      preview_entry("café".as_bytes(), Some("TEXT/PLAIN"), 100),
+      "café"
     );
   }
 }

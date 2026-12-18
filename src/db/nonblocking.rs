@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
-use rusqlite::OptionalExtension;
-
-use crate::db::{ClipboardDb, SqliteClipboardDb, StashError};
+use crate::db::{ClipboardDb, ExpiryState, SqliteClipboardDb, StashError};
 
 /// Async wrapper for database operations that runs blocking operations
 /// on a thread pool to avoid blocking the async runtime. Since
@@ -84,23 +82,15 @@ impl AsyncClipboardDb {
     .await
   }
 
-  pub async fn get_content_hash(
+  /// See [`SqliteClipboardDb::expiry_state`].
+  pub async fn get_expiry_state(
     &self,
     id: i64,
-  ) -> Result<Option<i64>, StashError> {
+  ) -> Result<ExpiryState, StashError> {
     let path = self.db_path.clone();
     blocking::unblock(move || {
       let db = Self::open_db_internal(&path)?;
-      let result: Option<i64> = db
-        .conn
-        .query_row(
-          "SELECT content_hash FROM clipboard WHERE id = ?1",
-          [id],
-          |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| StashError::ListDecode(e.to_string().into()))?;
-      Ok(result)
+      db.expiry_state(id)
     })
     .await
   }
@@ -175,15 +165,17 @@ mod tests {
 
       // Verify it was stored by checking content hash
       let hash = async_db
-        .get_content_hash(id)
+        .get_expiry_state(id)
         .await
         .expect("Failed to get hash")
+        .expect("Entry should exist")
+        .0
         .expect("Hash should exist");
 
       // Calculate expected hash
       let mut hasher = Fnv1aHasher::new();
       hasher.write(data);
-      let expected_hash = hasher.finish() as i64;
+      let expected_hash = hasher.finish();
 
       assert_eq!(hash, expected_hash, "Stored hash should match");
     });
@@ -272,16 +264,38 @@ mod tests {
   }
 
   #[test]
-  fn test_async_get_content_hash_not_found() {
+  fn test_async_get_expiry_state() {
     smol::block_on(async {
       let (async_db, _temp_dir) = setup_test_db();
 
-      let hash = async_db
-        .get_content_hash(999999)
-        .await
-        .expect("Should not fail on non-existent entry");
+      assert_eq!(async_db.get_expiry_state(999999).await.expect("read"), None);
 
-      assert!(hash.is_none(), "Hash should be None for non-existent entry");
+      let id = async_db
+        .store_entry(
+          b"entry with expiry".to_vec(),
+          100,
+          1000,
+          None,
+          None,
+          5_000_000,
+          None,
+          None,
+          None,
+        )
+        .await
+        .expect("store");
+      async_db
+        .set_expiration(id, 1234.5)
+        .await
+        .expect("set expiration");
+
+      let (hash, expires_at) = async_db
+        .get_expiry_state(id)
+        .await
+        .expect("read")
+        .expect("entry exists");
+      assert!(hash.is_some());
+      assert_eq!(expires_at, Some(1234.5));
     });
   }
 
@@ -331,7 +345,7 @@ mod tests {
       // vice versa.
       assert!(
         cloned
-          .get_content_hash(id1)
+          .get_expiry_state(id1)
           .await
           .expect("Failed to read id1")
           .is_some(),
@@ -339,7 +353,7 @@ mod tests {
       );
       assert!(
         async_db
-          .get_content_hash(id2)
+          .get_expiry_state(id2)
           .await
           .expect("Failed to read id2")
           .is_some(),
