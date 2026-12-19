@@ -269,57 +269,67 @@ impl WatchCommand for SqliteClipboardDb {
           // Expired entries to process
           let expired_ids = exp_queue.pop_expired(now);
           for id in expired_ids {
-            // Verify entry still exists and get its content_hash
-            let expired_hash: Option<i64> =
-              match async_db.get_content_hash(id).await {
-                Ok(hash) => hash,
-                Err(e) => {
-                  log::warn!("failed to get content hash for entry {id}: {e}");
-                  None
-                },
-              };
+            // Check the DB because re-copied rows leave stale queue times.
+            let expiry_state = match async_db.get_expiry_state(id).await {
+              Ok(state) => state,
+              Err(e) => {
+                log::warn!(
+                  "failed to read expiration state for entry {id}: {e}"
+                );
+                exp_queue.push(now + 1.0, id);
+                continue;
+              },
+            };
+            let Some((stored_hash, Some(db_expires_at))) = expiry_state else {
+              continue;
+            };
+            if db_expires_at > now {
+              log::debug!(
+                "ignoring stale expiration for entry {id} (expires at \
+                 {db_expires_at}, now {now})"
+              );
+              continue;
+            }
 
-            if let Some(stored_hash) = expired_hash {
-              // Mark as expired
-              if let Err(e) = async_db.mark_expired(id).await {
-                log::warn!("failed to mark entry {id} as expired: {e}");
-              } else {
-                log::info!("entry {id} marked as expired");
-              }
+            if let Err(e) = async_db.mark_expired(id).await {
+              log::warn!("failed to mark entry {id} as expired: {e}");
+              exp_queue.push(now + 1.0, id);
+              continue;
+            }
+            log::info!("entry {id} marked as expired");
 
-              // Check if this expired entry is currently in the clipboard
-              if let Ok((mut reader, ..)) =
+            // Clear the clipboard if it still holds this entry. Normalize
+            // first so X11/UTF-16 offers match the stored hash.
+            if let Some(stored_hash) = stored_hash
+              && let Ok((mut reader, current_mime, _)) =
                 negotiate_mime_type(mime_type_preference)
+            {
+              let mut current_buf = Vec::new();
+              if reader.read_to_end(&mut current_buf).is_ok()
+                && !current_buf.is_empty()
               {
-                let mut current_buf = Vec::new();
-                if reader.read_to_end(&mut current_buf).is_ok()
-                  && !current_buf.is_empty()
-                {
-                  let current_hash = hash_contents(&current_buf);
-                  // Convert stored i64 to u64 for comparison (preserves bit
-                  // pattern)
-                  if current_hash == stored_hash as u64 {
-                    // Clear the clipboard since expired content is still
-                    // there
-                    let mut opts = Options::new();
-                    opts
-                      .clipboard(wl_clipboard_rs::copy::ClipboardType::Regular);
-                    if opts
-                      .copy(
-                        Source::Bytes(Vec::new().into()),
-                        CopyMimeType::Autodetect,
-                      )
-                      .is_ok()
-                    {
-                      log::info!(
-                        "cleared clipboard containing expired entry {id}"
-                      );
-                      last_hash = None; // reset tracked hash
-                    } else {
-                      log::warn!(
-                        "failed to clear clipboard for expired entry {id}"
-                      );
-                    }
+                let (_, normalized) = crate::mime::normalize_text_payload(
+                  &current_mime,
+                  &current_buf,
+                );
+                if hash_contents(&normalized) == stored_hash {
+                  let mut opts = Options::new();
+                  opts.clipboard(wl_clipboard_rs::copy::ClipboardType::Regular);
+                  if opts
+                    .copy(
+                      Source::Bytes(Vec::new().into()),
+                      CopyMimeType::Autodetect,
+                    )
+                    .is_ok()
+                  {
+                    log::info!(
+                      "cleared clipboard containing expired entry {id}"
+                    );
+                    last_hash = None;
+                  } else {
+                    log::warn!(
+                      "failed to clear clipboard for expired entry {id}"
+                    );
                   }
                 }
               }
@@ -422,15 +432,7 @@ impl WatchCommand for SqliteClipboardDb {
                   log::info!("clipboard entry excluded by app filter");
                   last_hash = Some(current_hash);
                 },
-                Err(crate::db::StashError::Store(ref msg))
-                  if msg.contains("excluded by app filter") =>
-                {
-                  log::info!("clipboard entry excluded by app filter");
-                  last_hash = Some(current_hash);
-                },
-                Err(crate::db::StashError::Store(ref msg))
-                  if msg.contains("filtered by sensitive regex") =>
-                {
+                Err(crate::db::StashError::FilteredBySensitiveRegex) => {
                   log::debug!("clipboard entry excluded by sensitive regex");
                   last_hash = Some(current_hash);
                 },
