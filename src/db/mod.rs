@@ -1768,6 +1768,44 @@ mod tests {
   }
 
   #[test]
+  fn test_store_skips_password_manager_hint() {
+    let db = test_db();
+    let offered = [
+      "text/plain".to_string(),
+      PASSWORD_MANAGER_HINT_MIME_TYPE.to_string(),
+    ];
+    let store = |types: &[String]| {
+      db.store_entry(
+        std::io::Cursor::new(b"hunter2".to_vec()),
+        100,
+        1000,
+        None,
+        None,
+        DEFAULT_MAX_ENTRY_SIZE,
+        None,
+        Some(types),
+        Some("text/plain"),
+      )
+    };
+    let count = || {
+      db.conn
+        .query_row("SELECT COUNT(*) FROM clipboard", [], |row| {
+          row.get::<_, i64>(0)
+        })
+        .expect("Failed to count entries")
+    };
+
+    assert!(matches!(
+      store(&offered),
+      Err(StashError::SensitiveMimeHint)
+    ));
+    assert_eq!(count(), 0);
+
+    store(&offered[..1]).expect("Failed to store without the hint");
+    assert_eq!(count(), 1);
+  }
+
+  #[test]
   fn test_store_uri_list_content() {
     let db = test_db();
     let data = b"file:///home/user/document.pdf\nfile:///home/user/image.png";
