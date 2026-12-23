@@ -20,6 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unicode_width::UnicodeWidthChar;
+use wl_clipboard_rs::utils::PASSWORD_MANAGER_HINT_MIME_TYPE;
 
 use crate::hash::Fnv1aHasher;
 
@@ -644,7 +645,7 @@ impl ClipboardDb for SqliteClipboardDb {
     }
 
     if mime_types.is_some_and(|types| {
-      types.iter().any(|m| m == "x-kde-passwordManagerHint")
+      types.iter().any(|m| m == PASSWORD_MANAGER_HINT_MIME_TYPE)
     }) {
       warn!("clipboard entry excluded by password manager hint");
       return Err(StashError::SensitiveMimeHint);

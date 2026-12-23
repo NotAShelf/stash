@@ -61,6 +61,10 @@ struct WlCopyArgs {
   #[arg(short = 't', long = "type")]
   mime_type: Option<String>,
 
+  /// Hint that the content is sensitive
+  #[arg(long = "sensitive", action = ArgAction::SetTrue)]
+  sensitive: bool,
+
   /// Enable verbose logging
   #[arg(short = 'v', long = "verbose", action = ArgAction::Count)]
   verbose: u8,
@@ -190,6 +194,10 @@ fn configure_copy_options(
 
   if args.trim_newline {
     opts.trim_newline(true);
+  }
+
+  if args.sensitive {
+    opts.sensitive(true);
   }
 
   if args.omit_additional_text_mime_types {
