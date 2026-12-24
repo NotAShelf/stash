@@ -20,6 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unicode_width::UnicodeWidthChar;
+use wl_clipboard_rs::utils::PASSWORD_MANAGER_HINT_MIME_TYPE;
 
 use crate::hash::Fnv1aHasher;
 
@@ -644,7 +645,7 @@ impl ClipboardDb for SqliteClipboardDb {
     }
 
     if mime_types.is_some_and(|types| {
-      types.iter().any(|m| m == "x-kde-passwordManagerHint")
+      types.iter().any(|m| m == PASSWORD_MANAGER_HINT_MIME_TYPE)
     }) {
       warn!("clipboard entry excluded by password manager hint");
       return Err(StashError::SensitiveMimeHint);
@@ -1764,6 +1765,44 @@ mod tests {
       .query_row("SELECT COUNT(*) FROM clipboard", [], |row| row.get(0))
       .expect("Failed to count");
     assert_eq!(count, 1, "Existing data should be preserved");
+  }
+
+  #[test]
+  fn test_store_skips_password_manager_hint() {
+    let db = test_db();
+    let offered = [
+      "text/plain".to_string(),
+      PASSWORD_MANAGER_HINT_MIME_TYPE.to_string(),
+    ];
+    let store = |types: &[String]| {
+      db.store_entry(
+        std::io::Cursor::new(b"hunter2".to_vec()),
+        100,
+        1000,
+        None,
+        None,
+        DEFAULT_MAX_ENTRY_SIZE,
+        None,
+        Some(types),
+        Some("text/plain"),
+      )
+    };
+    let count = || {
+      db.conn
+        .query_row("SELECT COUNT(*) FROM clipboard", [], |row| {
+          row.get::<_, i64>(0)
+        })
+        .expect("Failed to count entries")
+    };
+
+    assert!(matches!(
+      store(&offered),
+      Err(StashError::SensitiveMimeHint)
+    ));
+    assert_eq!(count(), 0);
+
+    store(&offered[..1]).expect("Failed to store without the hint");
+    assert_eq!(count(), 1);
   }
 
   #[test]
