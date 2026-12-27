@@ -161,6 +161,29 @@ fn real_wayland_clipboard_round_trip_and_watch() {
   assert_success(&pasted);
   assert_eq!(pasted.stdout, [text.as_slice(), b"\n"].concat());
 
+  let secret = b"stash integration secret";
+  copy(&binaries, &["--type", "text/plain", "--sensitive"], secret);
+  let types = paste(&binaries, &["--list-types"]);
+  assert_success(&types);
+  let types = String::from_utf8_lossy(&types.stdout);
+  assert!(
+    types.lines().any(|mime| mime == "text/plain")
+      && types
+        .lines()
+        .any(|mime| mime == "x-kde-passwordManagerHint"),
+    "sensitive copy did not offer the content and the hint: {types}",
+  );
+  let hint = paste(&binaries, &[
+    "--no-newline",
+    "--type",
+    "x-kde-passwordManagerHint",
+  ]);
+  assert_success(&hint);
+  assert_eq!(hint.stdout, b"secret");
+  let pasted = paste(&binaries, &["--no-newline"]);
+  assert_success(&pasted);
+  assert_eq!(pasted.stdout, secret);
+
   let db = binaries.root.path().join("watch.sqlite");
   let _watcher = Watcher(
     binaries
@@ -202,4 +225,24 @@ fn real_wayland_clipboard_round_trip_and_watch() {
     );
     thread::sleep(POLL_INTERVAL);
   }
+
+  // The watcher skips a sensitive copy
+  copy(
+    &binaries,
+    &["--type", "text/plain", "--sensitive"],
+    b"stash watch secret",
+  );
+  thread::sleep(Duration::from_secs(2));
+  let output = binaries
+    .stash()
+    .args(["--db-path"])
+    .arg(&db)
+    .args(["list", "--format", "json"])
+    .output()
+    .expect("failed to query watcher database");
+  assert_success(&output);
+  assert!(
+    !String::from_utf8_lossy(&output.stdout).contains("stash watch secret"),
+    "watch stored a sensitive copy",
+  );
 }
