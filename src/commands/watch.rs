@@ -1,15 +1,18 @@
-use std::{collections::BinaryHeap, hash::Hasher, io::Read, time::Duration};
+use std::{
+  collections::BinaryHeap,
+  hash::Hasher,
+  io::Read,
+  sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+  },
+  time::Duration,
+};
 
-use smol::Timer;
 use wl_clipboard_rs::{
   copy::{MimeType as CopyMimeType, Options, Source},
-  paste::{
-    ClipboardType,
-    MimeType as PasteMimeType,
-    Seat,
-    get_contents,
-    get_mime_types_ordered,
-  },
+  paste::Seat,
+  watch::ClipboardEvent,
 };
 
 use crate::{
@@ -108,74 +111,427 @@ impl ExpirationQueue {
   }
 }
 
-/// Get clipboard contents using the source application's preferred MIME type.
-///
-/// See, `MimeType::Any` lets wl-clipboard-rs pick a type in arbitrary order,
-/// which causes issues when applications offer multiple types (e.g. file
-/// managers offering `text/uri-list` + `text/plain`, or Firefox offering
-/// `text/html` + `image/png` + `text/plain`).
-///
-/// This queries the ordered types via [`get_mime_types_ordered`], which
-/// preserves the Wayland protocol's offer order (source application's
-/// preference) and then requests the first type with [`MimeType::Specific`].
-///
-/// The two-step approach has a theoretical race (clipboard could change between
-/// the calls), but the wl-clipboard-rs API has no single-call variant that
-/// respects source ordering. A race simply produces an error that the polling
-/// loop handles like any other clipboard-empty/error case.
-///
-/// When `preference` is `"text"`, uses `MimeType::Text` directly (single call).
-/// When `preference` is `"image"`, picks the first offered `image/*` type.
-/// Otherwise picks the source's first offered type.
-///
-/// # Returns
-///
-/// The content reader, the selected MIME type, and ALL offered MIME
-/// types.
-/// Whether a MIME type is an HTML-flavored representation that a clipboard
-/// manager should deprioritize in favor of a plain-text or binary form.
-///
-/// Covers `text/html` (with optional parameters like `;charset=utf-8`) and
-/// Firefox's Mozilla-internal wrappers (`text/_moz_htmlcontext`,
-/// `text/_moz_htmlinfo`, ...). The latter are UTF-16 encoded and, if stored,
-/// get mislabeled as `text/plain` and truncate at the first NUL byte on paste.
-fn is_html_like(mime: &str) -> bool {
-  mime == "text/html"
-    || mime.starts_with("text/html;")
-    || mime.starts_with("text/_moz")
+/// Total read budget per selection (primary plus fallback).
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Reset on every read so active streams are not cut off as stalled.
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Producer-to-consumer events. Each selection is read before waiting again.
+enum WatchFetch {
+  Fetched(Vec<u8>, String, Vec<String>, u64),
+  // Current clipboard at startup for dedup only, never stored directly.
+  Seeded(Vec<u8>, String, u64),
+  Cleared(u64),
+  // Separate from Failed so the consumer clears dedup state on a bad offer.
+  FetchFailed(String, u64),
+  Failed(String, u64),
 }
 
-#[expect(clippy::type_complexity)]
-fn negotiate_mime_type(
-  preference: &str,
-) -> Result<(Box<dyn Read>, String, Vec<String>), wl_clipboard_rs::paste::Error>
-{
-  // Get all offered MIME types first (needed for persistence)
-  let offered =
-    get_mime_types_ordered(ClipboardType::Regular, Seat::Unspecified)?;
+/// Read an offer payload up to `cap` bytes within `deadline`.
+pub(crate) fn read_offer_timed(
+  offer: &mut wl_clipboard_rs::watch::Offer,
+  mime_type: &str,
+  cap: usize,
+  deadline: std::time::Instant,
+  cancel: Option<(&AtomicU64, u64)>,
+) -> Result<Vec<u8>, String> {
+  let mut reader = offer.receive(mime_type).map_err(|e| e.to_string())?;
+  read_pipe_timed(&mut reader, cap, deadline, cancel)
+}
 
-  if preference == "text" {
-    let (reader, mime_str) = get_contents(
-      ClipboardType::Regular,
-      Seat::Unspecified,
-      PasteMimeType::Text,
-    )?;
-    return Ok((Box::new(reader) as Box<dyn Read>, mime_str, offered));
+/// Read until EOF, `cap` bytes, `deadline`, or IDLE_READ_TIMEOUT.
+fn read_pipe_timed<R: Read + std::os::fd::AsFd>(
+  reader: &mut R,
+  cap: usize,
+  deadline: std::time::Instant,
+  cancel: Option<(&AtomicU64, u64)>,
+) -> Result<Vec<u8>, String> {
+  use std::os::fd::AsRawFd;
+
+  let fd = reader.as_fd().as_raw_fd();
+  let mut buf: Vec<u8> = Vec::new();
+  let mut chunk = [0u8; 8192];
+  let mut last_progress = std::time::Instant::now();
+
+  loop {
+    // Stop promptly when a newer selection supersedes this read.
+    if let Some((latest_seq, stamp)) = cancel
+      && latest_seq.load(Ordering::SeqCst) > stamp
+    {
+      return Err(ERR_SUPERSEDED.to_string());
+    }
+    if buf.len() > cap {
+      break;
+    }
+    let now = std::time::Instant::now();
+    let total_left = deadline
+      .checked_duration_since(now)
+      .filter(|d| !d.is_zero());
+    let idle_left = (last_progress + IDLE_READ_TIMEOUT)
+      .checked_duration_since(now)
+      .filter(|d| !d.is_zero());
+    let remaining = match (total_left, idle_left) {
+      (Some(total), Some(idle)) => total.min(idle),
+      (Some(_), None) => {
+        return Err("clipboard read stalled".to_string());
+      },
+      _ => return Err("clipboard read timed out".to_string()),
+    };
+    let mut pfd = libc::pollfd {
+      fd,
+      events: libc::POLLIN,
+      revents: 0,
+    };
+    // Wake periodically to check for supersession.
+    let slice = if cancel.is_some() {
+      remaining.min(Duration::from_millis(100))
+    } else {
+      remaining
+    };
+    let timeout_ms = slice.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: `pfd` is a valid, uniquely borrowed pollfd and `fd` is
+    // owned by `reader`, which outlives this call.
+    let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if ret < 0 {
+      let err = std::io::Error::last_os_error();
+      if err.kind() == std::io::ErrorKind::Interrupted {
+        continue;
+      }
+      return Err(err.to_string());
+    }
+    if ret == 0 {
+      continue; // Let the loop head report which limit expired.
+    }
+    if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+      return Err("clipboard pipe error".to_string());
+    }
+    if pfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+      match reader.read(&mut chunk) {
+        Ok(0) => break,
+        Ok(n) => {
+          buf.extend_from_slice(&chunk[..n]);
+          last_progress = std::time::Instant::now();
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+        Err(e) => return Err(e.to_string()),
+      }
+    }
+  }
+  Ok(buf)
+}
+
+/// Fetch the primary MIME target, falling back once on error or empty read.
+pub(crate) fn fetch_from_offer(
+  offer: &mut wl_clipboard_rs::watch::Offer,
+  mime_types: &[String],
+  preference: &str,
+  cap: usize,
+  cancel: Option<(&AtomicU64, u64)>,
+) -> Result<(Vec<u8>, String), String> {
+  let primary = crate::mime::select_primary_mime(mime_types, preference)
+    .cloned()
+    .ok_or_else(|| wl_clipboard_rs::paste::Error::NoMimeType.to_string())?;
+
+  // Share one total budget across both attempts.
+  let deadline = std::time::Instant::now() + READ_TIMEOUT;
+  let primary_result = read_offer_timed(offer, &primary, cap, deadline, cancel);
+  match primary_result {
+    Ok(buf) if !buf.is_empty() => Ok((buf, primary)),
+    // Skip fallback when superseded mid-read.
+    Err(e) if e == ERR_SUPERSEDED => Err(e),
+    // Retry once without the failed target.
+    primary_result => {
+      let candidates: Vec<String> = mime_types
+        .iter()
+        .filter(|mime| *mime != &primary)
+        .cloned()
+        .collect();
+      let fallback =
+        crate::mime::select_primary_mime(&candidates, preference).cloned();
+      match fallback {
+        Some(mime) => {
+          match read_offer_timed(offer, &mime, cap, deadline, cancel) {
+            Ok(buf) => Ok((buf, mime)),
+            Err(fallback_err) if fallback_err == ERR_SUPERSEDED => {
+              Err(fallback_err)
+            },
+            // Treat an empty primary plus a failed fallback as a failed fetch.
+            Err(fallback_err) => {
+              match primary_result {
+                Ok(buf) if buf.is_empty() => Err(fallback_err),
+                other => other.map(|buf| (buf, primary)),
+              }
+            },
+          }
+        },
+        None => primary_result.map(|buf| (buf, primary)),
+      }
+    },
+  }
+}
+
+// One-shot startup read for dedup seeding. Empty clipboards return None.
+fn seed_current_selection(
+  preference: &str,
+  cap: usize,
+) -> Option<(Vec<u8>, String)> {
+  let types = wl_clipboard_rs::paste::get_mime_types_ordered(
+    wl_clipboard_rs::paste::ClipboardType::Regular,
+    Seat::Unspecified,
+  )
+  .ok()?;
+  let mime = crate::mime::select_primary_mime(&types, preference)?.clone();
+  let (mut reader, _) = wl_clipboard_rs::paste::get_contents(
+    wl_clipboard_rs::paste::ClipboardType::Regular,
+    Seat::Unspecified,
+    wl_clipboard_rs::paste::MimeType::Specific(&mime),
+  )
+  .ok()?;
+  let deadline = std::time::Instant::now() + READ_TIMEOUT;
+  match read_pipe_timed(&mut reader, cap, deadline, None) {
+    Ok(buf) => Some((buf, mime)),
+    Err(e) => {
+      // Non-empty selection failed to read, so continue without a seed.
+      log::debug!("clipboard seed read failed: {e}");
+      None
+    },
+  }
+}
+
+// Event generation announcements from dispatcher to reader (matched FIFO).
+enum GenMsg {
+  Changed(u64, Vec<String>),
+  Cleared(u64),
+}
+
+// Sentinel for a read abandoned when a newer selection arrived.
+const ERR_SUPERSEDED: &str = "clipboard read superseded";
+
+// Split into two watchers sharing `latest_seq` because `watch::Offer` borrows
+// its `Watcher` and is not `Send`. The dispatcher bumps `latest_seq` promptly
+// without blocking on reads, and the reader matches events to fetch payloads
+// while aborting superseded reads.
+fn run_watcher_producer(
+  tx: std::sync::mpsc::Sender<WatchFetch>,
+  preference: String,
+  cap: usize,
+  latest_seq: Arc<AtomicU64>,
+) {
+  // Seed explicitly because compositors may omit an empty startup event.
+  if let Some((buf, mime)) = seed_current_selection(&preference, cap)
+    && tx.send(WatchFetch::Seeded(buf, mime, 0)).is_err()
+  {
+    return;
   }
 
-  let chosen = pick_mime(&offered, preference);
+  let (gen_tx, gen_rx) = std::sync::mpsc::channel::<GenMsg>();
+  let reader_tx = tx.clone();
+  let reader_latest = latest_seq.clone();
+  let reader_preference = preference.clone();
+  if let Err(e) = std::thread::Builder::new()
+    .name("stash-reader".to_string())
+    .spawn(move || {
+      run_reader_loop(reader_tx, gen_rx, reader_preference, cap, reader_latest)
+    })
+  {
+    log::error!("failed to spawn clipboard reader thread: {e}");
+    return;
+  }
 
-  match chosen {
-    Some(mime_str) => {
-      let (reader, actual_mime) = get_contents(
-        ClipboardType::Regular,
-        Seat::Unspecified,
-        PasteMimeType::Specific(mime_str),
-      )?;
+  let mut backoff = Duration::from_millis(500);
+  loop {
+    let mut watcher = match wl_clipboard_rs::watch::Watcher::new(
+      wl_clipboard_rs::watch::ClipboardType::Regular,
+      Seat::Unspecified,
+    ) {
+      Ok(watcher) => watcher,
+      Err(e) => {
+        if tx
+          .send(WatchFetch::Failed(
+            e.to_string(),
+            latest_seq.load(Ordering::SeqCst),
+          ))
+          .is_err()
+        {
+          return;
+        }
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+        continue;
+      },
+    };
 
-      Ok((Box::new(reader) as Box<dyn Read>, actual_mime, offered))
-    },
-    None => Err(wl_clipboard_rs::paste::Error::NoSeats),
+    loop {
+      match watcher.next_event() {
+        Ok(Some(ClipboardEvent::Changed { mime_types, .. })) => {
+          // Reset backoff only after a delivered event.
+          backoff = Duration::from_millis(500);
+          // Skip our own persist offers without bumping latest_seq.
+          if mime_types
+            .iter()
+            .any(|mime| crate::mime::is_stash_persist_marker(mime))
+          {
+            continue;
+          }
+          let seq = latest_seq.fetch_add(1, Ordering::SeqCst) + 1;
+          if gen_tx.send(GenMsg::Changed(seq, mime_types)).is_err() {
+            // Reader exited, so stop dispatching.
+            return;
+          }
+        },
+        Ok(Some(ClipboardEvent::Cleared { .. })) => {
+          backoff = Duration::from_millis(500);
+          let seq = latest_seq.fetch_add(1, Ordering::SeqCst) + 1;
+          if gen_tx.send(GenMsg::Cleared(seq)).is_err() {
+            return;
+          }
+        },
+        Ok(None) => break,
+        Err(e) => {
+          if tx
+            .send(WatchFetch::Failed(
+              e.to_string(),
+              latest_seq.load(Ordering::SeqCst),
+            ))
+            .is_err()
+          {
+            return;
+          }
+          break;
+        },
+      }
+    }
+
+    std::thread::sleep(backoff);
+    backoff = (backoff * 2).min(Duration::from_secs(30));
+  }
+}
+
+// Owns the second Watcher and reads payloads (retries locally on errors).
+fn run_reader_loop(
+  tx: std::sync::mpsc::Sender<WatchFetch>,
+  gen_rx: std::sync::mpsc::Receiver<GenMsg>,
+  preference: String,
+  cap: usize,
+  latest_seq: Arc<AtomicU64>,
+) {
+  let mut backoff = Duration::from_millis(500);
+  loop {
+    let mut watcher = match wl_clipboard_rs::watch::Watcher::new(
+      wl_clipboard_rs::watch::ClipboardType::Regular,
+      Seat::Unspecified,
+    ) {
+      Ok(watcher) => watcher,
+      Err(_) => {
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+        continue;
+      },
+    };
+
+    loop {
+      match watcher.next_event() {
+        Ok(Some(ClipboardEvent::Changed {
+          mime_types,
+          mut offer,
+          ..
+        })) => {
+          backoff = Duration::from_millis(500);
+          if mime_types
+            .iter()
+            .any(|mime| crate::mime::is_stash_persist_marker(mime))
+          {
+            continue;
+          }
+          let seq = match_gen(&gen_rx, Some(&mime_types), &latest_seq);
+          let fetched = fetch_from_offer(
+            &mut offer,
+            &mime_types,
+            &preference,
+            cap,
+            Some((&latest_seq, seq)),
+          );
+          let msg = match fetched {
+            Ok((buf, mime)) => {
+              Some(WatchFetch::Fetched(buf, mime, mime_types, seq))
+            },
+            // Drop silently since the newer generation follows.
+            Err(e) if e == ERR_SUPERSEDED => None,
+            Err(e) => Some(WatchFetch::FetchFailed(e, seq)),
+          };
+          if let Some(msg) = msg
+            && tx.send(msg).is_err()
+          {
+            return;
+          }
+        },
+        Ok(Some(ClipboardEvent::Cleared { .. })) => {
+          backoff = Duration::from_millis(500);
+          let seq = match_gen(&gen_rx, None, &latest_seq);
+          if tx.send(WatchFetch::Cleared(seq)).is_err() {
+            return;
+          }
+        },
+        Ok(None) => break,
+        Err(_) => break,
+      }
+    }
+
+    std::thread::sleep(backoff);
+    backoff = (backoff * 2).min(Duration::from_secs(30));
+  }
+}
+
+// Match a reader event to the dispatcher's FIFO announcement by MIME list.
+// Waits briefly if the dispatcher lags, then falls back to `latest_seq` so
+// watcher restarts can resync.
+fn match_gen(
+  gen_rx: &std::sync::mpsc::Receiver<GenMsg>,
+  sig: Option<&[String]>,
+  latest_seq: &AtomicU64,
+) -> u64 {
+  let matches = |msg: &GenMsg| {
+    match (msg, sig) {
+      (GenMsg::Changed(_, types), Some(want)) => types.as_slice() == want,
+      (GenMsg::Cleared(_), None) => true,
+      _ => false,
+    }
+  };
+  let seq_of = |msg: &GenMsg| {
+    match msg {
+      GenMsg::Changed(seq, _) | GenMsg::Cleared(seq) => *seq,
+    }
+  };
+
+  loop {
+    match gen_rx.try_recv() {
+      Ok(msg) => {
+        if matches(&msg) {
+          return seq_of(&msg);
+        }
+      },
+      Err(std::sync::mpsc::TryRecvError::Empty) => break,
+      Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+        return latest_seq.load(Ordering::SeqCst);
+      },
+    }
+  }
+
+  let deadline = std::time::Instant::now() + Duration::from_secs(1);
+  loop {
+    let Some(remaining) =
+      deadline.checked_duration_since(std::time::Instant::now())
+    else {
+      return latest_seq.load(Ordering::SeqCst);
+    };
+    match gen_rx.recv_timeout(remaining) {
+      Ok(msg) => {
+        if matches(&msg) {
+          return seq_of(&msg);
+        }
+      },
+      Err(_) => return latest_seq.load(Ordering::SeqCst),
+    }
   }
 }
 
@@ -239,7 +595,11 @@ impl WatchCommand for SqliteClipboardDb {
 
     // We use hashes for comparison instead of storing full contents
     let mut last_hash: Option<u64> = None;
-    let mut buf = Vec::with_capacity(4096);
+    // Generation of last_buf/last_mime for persist and expiry guards.
+    let mut last_gen: u64 = 0;
+    // Last normalized payload, kept to check expiry without re-reading.
+    let mut last_buf: Vec<u8> = Vec::new();
+    let mut last_mime = String::new();
 
     // Helper to hash clipboard contents using FNV-1a (deterministic across
     // runs)
@@ -248,18 +608,34 @@ impl WatchCommand for SqliteClipboardDb {
       hasher.write(data);
       hasher.finish()
     };
+    // Include base MIME so text/plain and text/uri-list stay distinct.
+    let content_fingerprint = |mime: &str, data: &[u8]| -> u64 {
+      let base = crate::mime::mime_base(mime);
+      let mut hasher = Fnv1aHasher::new();
+      hasher.write(base.as_bytes());
+      hasher.write(&[0]);
+      hasher.write(data);
+      hasher.finish()
+    };
 
-    // Initialize with current clipboard using smart MIME negotiation
-    if let Ok((mut reader, ..)) = negotiate_mime_type(mime_type_preference) {
-      buf.clear();
-      if reader.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-        last_hash = Some(hash_contents(&buf));
-      }
+    // Read past max_size so UTF-16 payloads that shrink on decode still fit.
+    let read_cap = max_size.saturating_mul(2).saturating_add(8192);
+
+    let (tx, rx) = std::sync::mpsc::channel::<WatchFetch>();
+    // Mutex lets unblock wait on the single-consumer receiver.
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    let preference_owned = mime_type_preference.to_owned();
+    let latest_seq = Arc::new(AtomicU64::new(0));
+    let producer_seq = latest_seq.clone();
+    if let Err(e) = std::thread::Builder::new()
+      .name("stash-watcher".to_string())
+      .spawn(move || {
+        run_watcher_producer(tx, preference_owned, read_cap, producer_seq)
+      })
+    {
+      log::error!("failed to spawn clipboard watcher thread: {e}");
+      return;
     }
-
-    let poll_interval = Duration::from_millis(500);
-    let max_retry_interval = Duration::from_secs(30);
-    let mut retry_interval = poll_interval;
 
     loop {
       // Process any pending expirations that are due now
@@ -277,9 +653,10 @@ impl WatchCommand for SqliteClipboardDb {
                   "failed to read expiration state for entry {id}: {e}"
                 );
                 exp_queue.push(now + 1.0, id);
-                continue;
+                None
               },
             };
+
             let Some((stored_hash, Some(db_expires_at))) = expiry_state else {
               continue;
             };
@@ -298,39 +675,31 @@ impl WatchCommand for SqliteClipboardDb {
             }
             log::info!("entry {id} marked as expired");
 
-            // Clear the clipboard if it still holds this entry. Normalize
-            // first so X11/UTF-16 offers match the stored hash.
             if let Some(stored_hash) = stored_hash
-              && let Ok((mut reader, current_mime, _)) =
-                negotiate_mime_type(mime_type_preference)
+              && !last_buf.is_empty()
+              && latest_seq.load(Ordering::SeqCst) == last_gen
             {
-              let mut current_buf = Vec::new();
-              if reader.read_to_end(&mut current_buf).is_ok()
-                && !current_buf.is_empty()
-              {
-                let (_, normalized) = crate::mime::normalize_text_payload(
-                  &current_mime,
-                  &current_buf,
-                );
-                if hash_contents(&normalized) == stored_hash {
-                  let mut opts = Options::new();
-                  opts.clipboard(wl_clipboard_rs::copy::ClipboardType::Regular);
-                  if opts
-                    .copy(
-                      Source::Bytes(Vec::new().into()),
-                      CopyMimeType::Autodetect,
-                    )
-                    .is_ok()
-                  {
-                    log::info!(
-                      "cleared clipboard containing expired entry {id}"
-                    );
-                    last_hash = None;
-                  } else {
-                    log::warn!(
-                      "failed to clear clipboard for expired entry {id}"
-                    );
-                  }
+              // Normalize so legacy or X11 offers match the stored hash.
+              let (_, stored_buf) =
+                crate::mime::normalize_text_payload(&last_mime, &last_buf);
+              if hash_contents(&stored_buf) == stored_hash {
+                let mut opts = Options::new();
+                opts.clipboard(wl_clipboard_rs::copy::ClipboardType::Regular);
+                if opts
+                  .copy(
+                    Source::Bytes(Vec::new().into()),
+                    CopyMimeType::Autodetect,
+                  )
+                  .is_ok()
+                {
+                  log::info!("cleared clipboard containing expired entry {id}");
+                  last_hash = None;
+                  last_buf.clear();
+                  last_mime.clear();
+                } else {
+                  log::warn!(
+                    "failed to clear clipboard for expired entry {id}"
+                  );
                 }
               }
             }
@@ -338,37 +707,70 @@ impl WatchCommand for SqliteClipboardDb {
         }
       }
 
-      // Normal clipboard polling (always run, even when expirations are
-      // pending)
-      match negotiate_mime_type(mime_type_preference) {
-        Ok((mut reader, _mime_type, _all_mimes)) => {
-          buf.clear();
-          if let Err(e) = reader.read_to_end(&mut buf) {
-            log::error!("failed to read clipboard contents: {e}");
-            retry_interval =
-              retry_interval.saturating_mul(2).min(max_retry_interval);
-            Timer::after(retry_interval).await;
-            continue;
+      // Bound the wait by the next due expiration.
+      let wait_for = match exp_queue.peek_next() {
+        Some(next_exp) => {
+          let now = SqliteClipboardDb::now();
+          // Clamp so corrupt or non-finite timestamps cannot panic.
+          let wait_secs = (next_exp - now).clamp(0.05, 3600.0);
+          Duration::from_secs_f64(if wait_secs.is_finite() {
+            wait_secs
+          } else {
+            3600.0
+          })
+        },
+        None => Duration::from_secs(3600),
+      };
+      let rx_wait = rx.clone();
+      let event = smol::unblock(move || {
+        rx_wait
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .recv_timeout(wait_for)
+      })
+      .await;
+
+      match event {
+        Ok(WatchFetch::Seeded(buf, mime_type, seq)) => {
+          let (normalized_mime, normalized) =
+            crate::mime::normalize_text_payload(&mime_type, &buf);
+          if !normalized.is_empty() && normalized.len() <= max_size {
+            last_buf.clone_from(&normalized);
+            last_mime.clone_from(&normalized_mime);
+            last_hash =
+              Some(content_fingerprint(&normalized_mime, &normalized));
+            last_gen = seq;
+          }
+        },
+        Ok(WatchFetch::Fetched(fetched, mime_type, all_mimes, seq)) => {
+          last_gen = seq;
+          let buf = fetched;
+          if buf.is_empty() {
+            // Reset dedup state so re-copying the previous text is not skipped.
+            last_hash = None;
+            last_buf.clear();
+            last_mime.clear();
           }
 
-          retry_interval = poll_interval;
-
-          // Only store if changed and not empty
           if !buf.is_empty() {
-            let current_hash = hash_contents(&buf);
+            let (selected_mime, buf_clone) =
+              crate::mime::normalize_text_payload(&mime_type, &buf);
+            // Keep only payloads small enough to have been stored.
+            if buf_clone.len() <= max_size {
+              last_buf.clone_from(&buf_clone);
+              last_mime.clone_from(&selected_mime);
+            } else {
+              last_buf.clear();
+              last_mime.clear();
+            }
+            let current_hash = content_fingerprint(&selected_mime, &buf_clone);
             if last_hash != Some(current_hash) {
-              // Clone buf for the async operation since it needs 'static
-              let buf_clone = buf.clone();
               #[expect(
                 clippy::cast_possible_wrap,
                 reason = "stored hash preserves the u64 bit pattern in sqlite"
               )]
-              let content_hash = Some(current_hash as i64);
-
-              // Clone data for persistence after successful store
-              let buf_for_persist = buf.clone();
-              let mime_types_for_persist = _all_mimes.clone();
-              let selected_mime = _mime_type.clone();
+              let content_hash = Some(hash_contents(&buf_clone) as i64);
+              let buf_for_persist = buf_clone.clone();
 
               match async_db
                 .store_entry(
@@ -379,7 +781,7 @@ impl WatchCommand for SqliteClipboardDb {
                   min_size,
                   max_size,
                   content_hash,
-                  Some(mime_types_for_persist.clone()),
+                  Some(all_mimes),
                   Some(selected_mime.clone()),
                 )
                 .await
@@ -388,28 +790,24 @@ impl WatchCommand for SqliteClipboardDb {
                   log::info!("stored new clipboard entry (id: {id})");
                   last_hash = Some(current_hash);
 
-                  // Persist clipboard: fork child to serve data.
-                  if persist {
-                    let clipboard_data = ClipboardData::new(
-                      buf_for_persist,
-                      mime_types_for_persist,
-                      selected_mime,
+                  if persist && latest_seq.load(Ordering::SeqCst) > seq {
+                    // Skip if a newer selection already landed.
+                    log::debug!(
+                      "skipping persistence for superseded entry {id}"
                     );
+                  } else if persist {
+                    let clipboard_data =
+                      ClipboardData::new(buf_for_persist, selected_mime);
 
                     if let Err(e) = clipboard_data.is_valid() {
                       log::debug!("clipboard persistence skipped: {e}");
-                    } else {
-                      smol::spawn(async move {
-                        let result = smol::unblock(move || {
-                          clipboard::persist_clipboard(clipboard_data)
-                        })
-                        .await;
-
-                        if let Err(e) = result {
-                          log::debug!("clipboard persistence failed: {e}");
-                        }
-                      })
-                      .detach();
+                    } else if let Err(e) = smol::unblock(move || {
+                      clipboard::persist_clipboard(clipboard_data)
+                    })
+                    .await
+                    {
+                      // Await so persists cannot overtake each other.
+                      log::debug!("clipboard persistence failed: {e}");
                     }
                   }
 
@@ -451,74 +849,53 @@ impl WatchCommand for SqliteClipboardDb {
                   log::debug!("clipboard entry below minimum size, skipping");
                   last_hash = Some(current_hash);
                 },
+                Err(
+                  crate::db::StashError::TooLarge(_)
+                  | crate::db::StashError::EmptyOrTooLarge,
+                ) => {
+                  log::debug!("clipboard entry too large, skipping");
+                  last_hash = Some(current_hash);
+                },
                 Err(e) => {
                   log::error!("failed to store clipboard entry: {e}");
-                  last_hash = Some(current_hash);
                 },
               }
             }
           }
         },
-        Err(e) => {
-          let error_msg = e.to_string();
-          if !error_msg.contains("empty") {
+        Ok(WatchFetch::Cleared(seq)) => {
+          last_gen = seq;
+          last_hash = None;
+          last_buf.clear();
+          last_mime.clear();
+        },
+        Ok(WatchFetch::FetchFailed(e, seq)) => {
+          last_gen = seq;
+          if !e.contains("empty") {
             log::error!("failed to get clipboard contents: {e}");
-            retry_interval =
-              retry_interval.saturating_mul(2).min(max_retry_interval);
+          }
+          // Clear cached state since the previous offer is gone.
+          last_hash = None;
+          last_buf.clear();
+          last_mime.clear();
+        },
+        Ok(WatchFetch::Failed(e, _seq)) => {
+          if !e.contains("empty") {
+            log::error!("failed to get clipboard contents: {e}");
           }
         },
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {},
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+          log::error!("clipboard watcher producer thread exited");
+          break;
+        },
       }
-
-      // Calculate sleep time: min of poll interval and time until next
-      // expiration
-      let sleep_duration = if let Some(next_exp) = exp_queue.peek_next() {
-        let now = SqliteClipboardDb::now();
-        let time_to_exp = (next_exp - now).max(0.0);
-        poll_interval.min(Duration::from_secs_f64(time_to_exp))
-      } else {
-        poll_interval
-      };
-      Timer::after(sleep_duration.max(retry_interval)).await;
     }
-  }
-}
-
-/// Given ordered offers and a preference, return the chosen MIME type.
-///
-/// Chromium's internal metadata is not clipboard content. Among usable offers,
-/// images win over HTML wrappers; otherwise plain text wins when the first
-/// usable offer is an HTML wrapper. Other formats retain source ordering.
-fn pick_mime<'a>(
-  offered: &'a [String],
-  preference: &str,
-) -> Option<&'a String> {
-  let usable = offered
-    .iter()
-    .filter(|mime| !mime.starts_with("chromium/x-internal-"));
-  let first = usable.clone().next();
-  let image = usable.clone().find(|mime| mime.starts_with("image/"));
-
-  if preference == "image" {
-    image.or(first)
-  } else if image.is_some() {
-    image
-  } else if first.is_some_and(|mime| is_html_like(mime)) {
-    usable
-      .clone()
-      .find(|mime| {
-        mime.as_str() == "text/plain" || mime.starts_with("text/plain;")
-      })
-      .or_else(|| usable.clone().find(|mime| !is_html_like(mime)))
-      .or(first)
-  } else {
-    first
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use super::*;
-
   #[test]
   fn test_electron_private_metadata_is_not_content() {
     let token = "chromium/x-internal-source-rfh-token";
@@ -529,6 +906,21 @@ mod tests {
         Some("text/plain;charset=utf-8"),
       ),
       (vec![token, "text/plain", "image/png"], Some("image/png")),
+      (
+        vec!["UTF8_STRING", "text/plain;charset=utf-8", "STRING", "TEXT"],
+        Some("UTF8_STRING"),
+      ),
+      // Legacy STRING yields to the UTF-8 representations.
+      (
+        vec!["STRING", "text/plain", "UTF8_STRING"],
+        Some("text/plain"),
+      ),
+      (vec!["UTF8_STRING", "STRING"], Some("UTF8_STRING")),
+      (vec!["text/x-moz-url", "text/plain"], Some("text/plain")),
+      (
+        vec!["image/png", "text/x-moz-url", "text/plain"],
+        Some("image/png"),
+      ),
       (
         vec![token, "text/uri-list", "text/plain"],
         Some("text/uri-list"),
@@ -544,20 +936,26 @@ mod tests {
     for (types, expected) in cases {
       let offered: Vec<String> = types.into_iter().map(String::from).collect();
       assert_eq!(
-        pick_mime(&offered, "any").map(String::as_str),
+        crate::mime::select_primary_mime(&offered, "any").map(String::as_str),
         expected,
         "offered MIME types: {offered:?}",
       );
     }
 
     let offered = vec![token.to_string(), "text/plain".to_string()];
-    assert_eq!(pick_mime(&offered, "image").unwrap(), "text/plain");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "image").unwrap(),
+      "text/plain"
+    );
   }
 
   #[test]
   fn test_pick_first_offered() {
     let offered = vec!["text/uri-list".to_string(), "text/plain".to_string()];
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "text/uri-list");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "text/uri-list"
+    );
   }
 
   #[test]
@@ -567,20 +965,26 @@ mod tests {
       "image/png".to_string(),
       "text/plain".to_string(),
     ];
-    assert_eq!(pick_mime(&offered, "image").unwrap(), "image/png");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "image").unwrap(),
+      "image/png"
+    );
   }
 
   #[test]
   fn test_pick_image_preference_falls_back() {
     // No image types in offer set; first type is used as fallback.
     let offered = vec!["text/html".to_string(), "text/plain".to_string()];
-    assert_eq!(pick_mime(&offered, "image").unwrap(), "text/html");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "image").unwrap(),
+      "text/html"
+    );
   }
 
   #[test]
   fn test_pick_empty_offered() {
     let offered: Vec<String> = vec![];
-    assert!(pick_mime(&offered, "any").is_none());
+    assert!(crate::mime::select_primary_mime(&offered, "any").is_none());
   }
 
   #[test]
@@ -592,39 +996,52 @@ mod tests {
       "image/png".to_string(),
       "text/plain".to_string(),
     ];
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "image/png");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "image/png"
+    );
   }
 
   #[test]
   fn test_pick_image_over_html_electron() {
     // Electron apps also put text/html before image types
     let offered = vec!["text/html".to_string(), "image/jpeg".to_string()];
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "image/jpeg");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "image/jpeg"
+    );
   }
 
   #[test]
   fn test_pick_html_fallback_when_only_html() {
     // text/html is used when it is the only offered type.
     let offered = vec!["text/html".to_string()];
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "text/html");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "text/html"
+    );
   }
 
   #[test]
   fn test_pick_text_over_html_when_no_image() {
     // html + plain with no image type; plain text wins over html.
     let offered = vec!["text/html".to_string(), "text/plain".to_string()];
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "text/plain");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "text/plain"
+    );
   }
 
   #[test]
   fn test_pick_plain_text_over_uri_list_after_html() {
+    // Plain text beats uri-list after HTML. A leading uri-list still wins.
     let offered = vec![
       "text/html".to_string(),
       "text/uri-list".to_string(),
       "text/plain;charset=utf-8".to_string(),
     ];
     assert_eq!(
-      pick_mime(&offered, "any").unwrap(),
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
       "text/plain;charset=utf-8"
     );
   }
@@ -641,7 +1058,10 @@ mod tests {
       "text/_moz_htmlinfo".to_string(),
       "text/plain".to_string(),
     ];
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "text/plain");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "text/plain"
+    );
   }
 
   #[test]
@@ -650,60 +1070,56 @@ mod tests {
       "text/html;charset=utf-8".to_string(),
       "text/plain".to_string(),
     ];
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "text/plain");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "text/plain"
+    );
   }
 
   #[test]
   fn test_pick_file_manager_uri_list_first() {
     // File managers typically offer uri-list first
     let offered = vec!["text/uri-list".to_string(), "text/plain".to_string()];
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "text/uri-list");
-  }
-
-  /// Test that "text" preference is handled separately from pick_mime logic.
-  /// Documents that "text" preference uses PasteMimeType::Text directly
-  /// without querying MIME type ordering. This is functionally a regression
-  /// test for `negotiate_mime_type()`, which is load bearing, to ensure that
-  /// we don't mess it up.
-  #[test]
-  fn test_text_preference_behavior() {
-    // When preference is "text", negotiate_mime_type() should:
-    // 1. Use PasteMimeType::Text directly (no ordering query via
-    //    get_mime_types_ordered)
-    // 2. Return content with text/plain MIME type
-    //
-    // Note: "text" is NOT passed to pick_mime() - it's handled separately
-    // in negotiate_mime_type() before the pick_mime logic.
-    // This test documents the separation of concerns.
-    let offered = vec![
-      "text/html".to_string(),
-      "image/png".to_string(),
-      "text/plain".to_string(),
-    ];
-    // pick_mime is only called for "image" and "any" preferences
-    // "text" goes through a different code path
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "image/png");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "text/uri-list"
+    );
   }
 
   /// Test MIME type selection priority for "any" preference with multiple
   /// types. Documents that:
-  /// 1. Image types are preferred over text/html
-  /// 2. Non-html text types are preferred over text/html
+  /// 1. Image types are preferred over text representations
+  /// 2. Plain text is preferred over a leading HTML wrapper
   /// 3. First offered type is used when no special cases match
   #[test]
   fn test_any_preference_selection_priority() {
-    // Priority 1: Image over HTML
+    // Priority 1: Image over HTML and over plain text
     let offered = vec!["text/html".to_string(), "image/png".to_string()];
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "image/png");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "image/png"
+    );
+
+    let offered = vec!["text/plain".to_string(), "image/png".to_string()];
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "image/png"
+    );
 
     // Priority 2: Plain text over HTML
     let offered = vec!["text/html".to_string(), "text/plain".to_string()];
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "text/plain");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "text/plain"
+    );
 
     // Priority 3: First type when no special handling
     let offered =
       vec!["application/json".to_string(), "text/plain".to_string()];
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "application/json");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "application/json"
+    );
   }
 
   /// Test "image" preference behavior.
@@ -718,11 +1134,17 @@ mod tests {
       "image/png".to_string(),
       "text/plain".to_string(),
     ];
-    assert_eq!(pick_mime(&offered, "image").unwrap(), "image/jpeg");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "image").unwrap(),
+      "image/jpeg"
+    );
 
     // No images - fall back to first
     let offered = vec!["text/html".to_string(), "text/plain".to_string()];
-    assert_eq!(pick_mime(&offered, "image").unwrap(), "text/html");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "image").unwrap(),
+      "text/html"
+    );
   }
 
   /// Test edge case: text/html as only option.
@@ -730,8 +1152,14 @@ mod tests {
   #[test]
   fn test_html_fallback_as_only_option() {
     let offered = vec!["text/html".to_string()];
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "text/html");
-    assert_eq!(pick_mime(&offered, "image").unwrap(), "text/html");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "text/html"
+    );
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "image").unwrap(),
+      "text/html"
+    );
   }
 
   /// Test complex Firefox scenario with all MIME types.
@@ -753,10 +1181,16 @@ mod tests {
     ];
 
     // "any" should pick image/png (first image, skipping HTML)
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "image/png");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "image/png"
+    );
 
     // "image" should pick image/png
-    assert_eq!(pick_mime(&offered, "image").unwrap(), "image/png");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "image").unwrap(),
+      "image/png"
+    );
   }
 
   /// Test complex Electron app scenario.
@@ -769,18 +1203,24 @@ mod tests {
       "text/plain".to_string(),
     ];
 
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "image/png");
-    assert_eq!(pick_mime(&offered, "image").unwrap(), "image/png");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "image/png"
+    );
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "image").unwrap(),
+      "image/png"
+    );
   }
 
   /// Test that the function handles empty offers correctly.
-  /// Documents that empty offers result in an error (NoSeats equivalent).
+  /// Documents that empty offers yield no selection.
   #[test]
   fn test_empty_offers_behavior() {
     let offered: Vec<String> = vec![];
-    assert!(pick_mime(&offered, "any").is_none());
-    assert!(pick_mime(&offered, "image").is_none());
-    assert!(pick_mime(&offered, "text").is_none());
+    assert!(crate::mime::select_primary_mime(&offered, "any").is_none());
+    assert!(crate::mime::select_primary_mime(&offered, "image").is_none());
+    assert!(crate::mime::select_primary_mime(&offered, "text").is_none());
   }
 
   /// Test file manager behavior with URI lists.
@@ -795,9 +1235,50 @@ mod tests {
     ];
 
     // "any" should pick text/uri-list (first)
-    assert_eq!(pick_mime(&offered, "any").unwrap(), "text/uri-list");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "text/uri-list"
+    );
 
     // "image" should fall back to text/uri-list
-    assert_eq!(pick_mime(&offered, "image").unwrap(), "text/uri-list");
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "image").unwrap(),
+      "text/uri-list"
+    );
+  }
+
+  /// ICCCM control targets must never be chosen as content.
+  #[test]
+  fn test_control_targets_are_not_content() {
+    for target in ["TARGETS", "TIMESTAMP", "SAVE_TARGETS", "MULTIPLE"] {
+      assert!(
+        crate::mime::is_control_target(target),
+        "{target} should be a control"
+      );
+    }
+    // X11 text atoms carry content and must not be treated as controls.
+    for atom in ["STRING", "UTF8_STRING", "TEXT"] {
+      assert!(
+        !crate::mime::is_control_target(atom),
+        "{atom} carries content"
+      );
+    }
+  }
+
+  #[test]
+  fn test_pick_skips_leading_control_targets() {
+    let offered = vec![
+      "TIMESTAMP".to_string(),
+      "TARGETS".to_string(),
+      "text/plain;charset=utf-8".to_string(),
+    ];
+    assert_eq!(
+      crate::mime::select_primary_mime(&offered, "any").unwrap(),
+      "text/plain;charset=utf-8"
+    );
+
+    // An offer of only control targets yields no content choice.
+    let controls = vec!["TARGETS".to_string(), "SAVE_TARGETS".to_string()];
+    assert!(crate::mime::select_primary_mime(&controls, "any").is_none());
   }
 }
