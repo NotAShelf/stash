@@ -53,6 +53,138 @@ pub fn mime_base(mime: &str) -> String {
     .to_ascii_lowercase()
 }
 
+/// ICCCM protocol targets that carry no clipboard payload.
+pub fn is_control_target(mime: &str) -> bool {
+  matches!(mime, "TARGETS" | "TIMESTAMP" | "SAVE_TARGETS" | "MULTIPLE")
+}
+
+/// Marker MIME type added to `stash watch --persist` offers.
+pub const STASH_PERSIST_MARKER_BASE: &str = "application/x-stash-persist";
+
+/// Whether `mime` is the persist marker (ignoring parameters).
+pub fn is_stash_persist_marker(mime: &str) -> bool {
+  mime_base(mime) == STASH_PERSIST_MARKER_BASE
+}
+
+/// Controls, password hint, Chromium tokens, and the persist marker.
+pub fn is_non_content_mime(mime: &str) -> bool {
+  is_control_target(mime)
+    || mime.eq_ignore_ascii_case(
+      wl_clipboard_rs::utils::PASSWORD_MANAGER_HINT_MIME_TYPE,
+    )
+    || mime_base(mime).starts_with("chromium/x-internal-")
+    || is_stash_persist_marker(mime)
+}
+
+/// Mozilla internal flavors (`text/_moz_*`, `text/x-moz-url*`).
+pub fn is_mozilla_auxiliary_mime(mime: &str) -> bool {
+  let base = mime_base(mime);
+  base.starts_with("text/_moz_") || base.starts_with("text/x-moz-url")
+}
+
+/// Whether `mime` is `text/html` (ignoring parameters).
+pub fn is_html_mime(mime: &str) -> bool {
+  mime_base(mime) == "text/html"
+}
+
+fn is_plain_text_mime(mime: &str) -> bool {
+  mime_base(mime) == "text/plain"
+}
+
+// Lossless UTF-8 plain-text targets.
+fn is_utf8_text_rep(mime: &str) -> bool {
+  mime == "UTF8_STRING" || is_plain_text_mime(mime)
+}
+
+// Legacy X11 atoms whose bytes may not be UTF-8 (STRING decodes as Latin-1,
+// so UTF-8 bytes served under it mojibake). Prefer UTF-8 targets when offered.
+fn is_legacy_text_atom(mime: &str) -> bool {
+  matches!(mime, "STRING" | "TEXT" | "COMPOUND_TEXT")
+}
+
+/// Pick the primary target from an ordered offer, skipping non-content and
+/// Mozilla auxiliary types unless nothing else remains. Under `any`, images
+/// beat text, legacy X11 atoms yield to UTF-8 text, and plain text beats
+/// other non-HTML types after a leading HTML or Mozilla wrapper.
+pub fn select_primary_mime<'a>(
+  offered: &'a [String],
+  preference: &str,
+) -> Option<&'a String> {
+  let candidates: Vec<&'a String> = offered
+    .iter()
+    .filter(|mime| {
+      !is_non_content_mime(mime) && !is_mozilla_auxiliary_mime(mime)
+    })
+    .collect();
+
+  let has_utf8_rep = candidates.iter().any(|mime| is_utf8_text_rep(mime));
+
+  if preference == "text" {
+    // Drop legacy atoms when UTF-8 text exists so is_text won't pick STRING.
+    let lib_input: Vec<String> = candidates
+      .iter()
+      .filter(|mime| !(has_utf8_rep && is_legacy_text_atom(mime)))
+      .map(|mime| (*mime).clone())
+      .collect();
+    let selected = wl_clipboard_rs::paste::select_mime_type(
+      lib_input,
+      wl_clipboard_rs::paste::MimeType::Text,
+    );
+    if let Some(selected) = selected {
+      return candidates.iter().find(|mime| ***mime == selected).copied();
+    }
+    // Fall back to any remaining text offer (for example, case variants).
+    return offered.iter().find(|mime| {
+      !is_non_content_mime(mime)
+        && (is_mozilla_auxiliary_mime(mime)
+          || is_x11_text_atom(mime)
+          || mime_base(mime).starts_with("text/"))
+    });
+  }
+
+  let first = candidates
+    .iter()
+    .find(|mime| !(has_utf8_rep && is_legacy_text_atom(mime)))
+    .copied()
+    .or_else(|| candidates.first().copied())
+    .or_else(|| offered.iter().find(|mime| !is_non_content_mime(mime)))?;
+  let image = candidates
+    .iter()
+    .find(|mime| mime_base(mime).starts_with("image/"))
+    .copied();
+
+  if preference == "image" {
+    return image.or(Some(first));
+  }
+
+  if let Some(image) = image {
+    return Some(image);
+  }
+
+  // Treat a leading Mozilla auxiliary offer as an HTML wrapper too.
+  let leading_wrapper = offered
+    .iter()
+    .find(|mime| !is_non_content_mime(mime))
+    .is_some_and(|mime| is_html_mime(mime) || is_mozilla_auxiliary_mime(mime));
+  if leading_wrapper {
+    return candidates
+      .iter()
+      .find(|mime| is_plain_text_mime(mime))
+      .copied()
+      .or_else(|| {
+        candidates
+          .iter()
+          .find(|mime| {
+            !(is_html_mime(mime) || has_utf8_rep && is_legacy_text_atom(mime))
+          })
+          .copied()
+      })
+      .or(Some(first));
+  }
+
+  Some(first)
+}
+
 fn decode_utf16_strict(data: &[u8], big_endian: bool) -> Option<Vec<u8>> {
   // Reject a BOM that contradicts the expected byte order
   match data {
@@ -912,6 +1044,279 @@ mod tests {
         "text/plain;charset=utf-8".to_string(),
         "café".as_bytes().to_vec()
       )
+    );
+  }
+
+  fn offered(types: &[&str]) -> Vec<String> {
+    types.iter().map(|s| (*s).to_string()).collect()
+  }
+
+  #[test]
+  fn test_select_primary_any_policy() {
+    // Keep offer order unless an image, wrapper, or legacy atom rule applies.
+    assert_eq!(
+      select_primary_mime(&offered(&["STRING", "text/plain"]), "any").unwrap(),
+      "text/plain"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["STRING", "UTF8_STRING"]), "any").unwrap(),
+      "UTF8_STRING"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["TEXT", "text/plain"]), "any").unwrap(),
+      "text/plain"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["COMPOUND_TEXT", "UTF8_STRING"]), "any")
+        .unwrap(),
+      "UTF8_STRING"
+    );
+    // Atom-only offers still select in offer order.
+    assert_eq!(
+      select_primary_mime(&offered(&["STRING"]), "any").unwrap(),
+      "STRING"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["STRING", "TEXT"]), "any").unwrap(),
+      "STRING"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["text/uri-list", "text/plain"]), "any")
+        .unwrap(),
+      "text/uri-list"
+    );
+    // Images beat text in `any` for browser Copy Image offers.
+    assert_eq!(
+      select_primary_mime(&offered(&["text/plain", "image/png"]), "any")
+        .unwrap(),
+      "image/png"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["text/html", "image/png"]), "any")
+        .unwrap(),
+      "image/png"
+    );
+    // Plain text beats uri-list after HTML.
+    assert_eq!(
+      select_primary_mime(
+        &offered(&["text/html", "text/uri-list", "text/plain;charset=utf-8"]),
+        "any"
+      )
+      .unwrap(),
+      "text/plain;charset=utf-8"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["text/html", "text/plain"]), "any")
+        .unwrap(),
+      "text/plain"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["text/html"]), "any").unwrap(),
+      "text/html"
+    );
+    // Media-type comparisons are case-insensitive.
+    assert_eq!(
+      select_primary_mime(&offered(&["TEXT/HTML", "IMAGE/PNG"]), "any")
+        .unwrap(),
+      "IMAGE/PNG"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["Text/Html", "Text/Plain"]), "any")
+        .unwrap(),
+      "Text/Plain"
+    );
+    assert_eq!(select_primary_mime(&[], "any"), None);
+    // First plain-text offer wins in offer order.
+    assert_eq!(
+      select_primary_mime(
+        &offered(&["text/plain;charset=utf-8", "text/plain"]),
+        "any"
+      )
+      .unwrap(),
+      "text/plain;charset=utf-8"
+    );
+  }
+
+  #[test]
+  fn test_select_primary_skips_non_content_and_auxiliary() {
+    assert_eq!(
+      select_primary_mime(
+        &offered(&["chromium/x-internal-source-rfh-token", "text/plain"]),
+        "any"
+      )
+      .unwrap(),
+      "text/plain"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["SAVE_TARGETS", "image/png"]), "any")
+        .unwrap(),
+      "image/png"
+    );
+    assert_eq!(
+      select_primary_mime(
+        &offered(&["text/_moz_htmlcontext", "text/plain"]),
+        "any"
+      )
+      .unwrap(),
+      "text/plain"
+    );
+    // A leading Mozilla auxiliary counts as an HTML wrapper.
+    assert_eq!(
+      select_primary_mime(
+        &offered(&["text/_moz_htmlcontext", "text/uri-list", "text/plain"]),
+        "any"
+      )
+      .unwrap(),
+      "text/plain"
+    );
+    // Fall back to auxiliary types when nothing else is offered.
+    assert_eq!(
+      select_primary_mime(&offered(&["text/_moz_htmlcontext"]), "any").unwrap(),
+      "text/_moz_htmlcontext"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["TARGETS", "TIMESTAMP"]), "any"),
+      None
+    );
+  }
+
+  #[test]
+  fn test_select_primary_preferences() {
+    assert_eq!(
+      select_primary_mime(
+        &offered(&["text/plain", "image/jpeg", "image/png"]),
+        "image"
+      )
+      .unwrap(),
+      "image/jpeg"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["text/html", "text/plain"]), "image")
+        .unwrap(),
+      "text/html"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["IMAGE/PNG"]), "image").unwrap(),
+      "IMAGE/PNG"
+    );
+    // Allow Mozilla auxiliary text when nothing else matches `text`.
+    assert_eq!(
+      select_primary_mime(&offered(&["text/_moz_htmlcontext"]), "text")
+        .unwrap(),
+      "text/_moz_htmlcontext"
+    );
+    assert_eq!(select_primary_mime(&offered(&["image/png"]), "text"), None);
+  }
+
+  #[test]
+  fn test_text_preference_behavior() {
+    // Delegate `text` to wl-clipboard-rs, which prefers UTF8_STRING.
+    assert_eq!(
+      select_primary_mime(
+        &offered(&["text/html", "UTF8_STRING", "text/plain"]),
+        "text"
+      )
+      .unwrap(),
+      "UTF8_STRING"
+    );
+    assert_eq!(
+      select_primary_mime(
+        &offered(&["text/html", "image/png", "text/plain"]),
+        "any"
+      )
+      .unwrap(),
+      "image/png"
+    );
+    // Legacy STRING must not beat text/plain under `text`.
+    assert_eq!(
+      select_primary_mime(&offered(&["STRING", "text/plain"]), "text").unwrap(),
+      "text/plain"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["STRING", "TEXT"]), "text").unwrap(),
+      "STRING"
+    );
+  }
+
+  #[test]
+  fn test_select_primary_legacy_atom_edges() {
+    // Leading legacy atoms do not yield to HTML or uri-list.
+    assert_eq!(
+      select_primary_mime(&offered(&["STRING", "text/html"]), "any").unwrap(),
+      "STRING"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["STRING", "text/uri-list"]), "any")
+        .unwrap(),
+      "STRING"
+    );
+    // Plain text still beats both HTML and a legacy atom.
+    assert_eq!(
+      select_primary_mime(
+        &offered(&["text/html", "STRING", "text/plain"]),
+        "any"
+      )
+      .unwrap(),
+      "text/plain"
+    );
+    // Fall back to a legacy atom over leading HTML.
+    assert_eq!(
+      select_primary_mime(&offered(&["text/html", "STRING"]), "any").unwrap(),
+      "STRING"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["COMPOUND_TEXT", "image/png"]), "any")
+        .unwrap(),
+      "image/png"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["COMPOUND_TEXT"]), "any").unwrap(),
+      "COMPOUND_TEXT"
+    );
+    // Under `text`, legacy atoms yield to UTF-8 targets.
+    assert_eq!(
+      select_primary_mime(
+        &offered(&["STRING", "text/plain;charset=utf-8"]),
+        "text"
+      )
+      .unwrap(),
+      "text/plain;charset=utf-8"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&["STRING", "UTF8_STRING"]), "text")
+        .unwrap(),
+      "UTF8_STRING"
+    );
+    // Keep legacy atom when it is the only text offer.
+    assert_eq!(
+      select_primary_mime(&offered(&["STRING", "image/png"]), "text").unwrap(),
+      "STRING"
+    );
+  }
+
+  #[test]
+  fn test_persist_marker_is_non_content() {
+    let marker = STASH_PERSIST_MARKER_BASE;
+    assert!(is_stash_persist_marker(marker));
+    // Older parameterized marker spellings still match via mime_base.
+    assert!(is_stash_persist_marker(
+      "application/x-stash-persist;instance=0123456789abcdef"
+    ));
+    assert!(is_stash_persist_marker(STASH_PERSIST_MARKER_BASE));
+    assert!(is_non_content_mime(marker));
+    assert!(!is_stash_persist_marker(
+      "application/x-stash-persist-other"
+    ));
+    assert!(!is_stash_persist_marker("text/plain"));
+    // Never pick the marker over real targets.
+    assert_eq!(select_primary_mime(&offered(&[marker]), "any"), None);
+    assert_eq!(
+      select_primary_mime(&offered(&[marker, "text/plain"]), "any").unwrap(),
+      "text/plain"
+    );
+    assert_eq!(
+      select_primary_mime(&offered(&[marker, "UTF8_STRING"]), "text").unwrap(),
+      "UTF8_STRING"
     );
   }
 }

@@ -1,25 +1,14 @@
-use std::{
-  process::exit,
-  sync::atomic::{AtomicI32, Ordering},
-};
-
 use wl_clipboard_rs::copy::{
   ClipboardType,
+  MimeSource,
   MimeType as CopyMimeType,
   Options,
-  PreparedCopy,
   ServeRequests,
   Source,
 };
 
-/// Maximum number of paste requests to serve before exiting. This (hopefully)
-/// bounds the lifetime of a stale persistence child if the compositor does not
-/// revoke its selection cleanly.
+/// Cap paste requests per serving thread so stale offers cannot linger.
 const MAX_SERVE_REQUESTS: usize = 1000;
-
-/// PID of the current clipboard persistence child process. Used to detect when
-/// clipboard content is from our own serve process.
-static SERVING_PID: AtomicI32 = AtomicI32::new(0);
 
 /// Result type for persistence operations.
 pub type PersistenceResult<T> = Result<T, PersistenceError>;
@@ -30,42 +19,32 @@ pub enum PersistenceError {
   #[error("failed to prepare copy: {0}")]
   PrepareFailed(String),
 
-  #[error("failed to fork: {0}")]
-  ForkFailed(String),
-
   #[error("clipboard data too large: {0} bytes")]
   DataTooLarge(usize),
 
   #[error("clipboard content is empty")]
   EmptyContent,
 
-  #[error("no mime types to offer")]
-  NoMimeTypes,
+  #[error("no selected mime type to offer")]
+  NoSelectedMime,
 }
 
-/// Clipboard data with all MIME types for persistence.
+/// Clipboard data captured from one selection, for persistence.
 #[derive(Debug, Clone)]
 pub struct ClipboardData {
   /// The actual clipboard content.
   pub content: Vec<u8>,
 
-  /// All MIME types offered by the source. Preserves order.
-  pub mime_types: Vec<String>,
-
-  /// The MIME type that was selected for storage.
+  /// Selected MIME type. Other offered types were never read and must not
+  /// be advertised for these bytes (except plain-text aliases).
   pub selected_mime: String,
 }
 
 impl ClipboardData {
   /// Create new clipboard data.
-  pub fn new(
-    content: Vec<u8>,
-    mime_types: Vec<String>,
-    selected_mime: String,
-  ) -> Self {
+  pub fn new(content: Vec<u8>, selected_mime: String) -> Self {
     Self {
       content,
-      mime_types,
       selected_mime,
     }
   }
@@ -82,136 +61,62 @@ impl ClipboardData {
       return Err(PersistenceError::DataTooLarge(self.content.len()));
     }
 
-    if self.mime_types.is_empty() {
-      return Err(PersistenceError::NoMimeTypes);
+    if self.selected_mime.is_empty()
+      || crate::mime::is_non_content_mime(&self.selected_mime)
+    {
+      return Err(PersistenceError::NoSelectedMime);
     }
 
     Ok(())
   }
 }
 
-/// Persist clipboard data by forking a background process that serves it.
-///
-/// 1. Prepares a clipboard copy operation with the selected MIME type
-/// 2. Forks a child process
-/// 3. The child serves clipboard data indefinitely (until MAX_SERVE_REQUESTS)
-/// 4. The parent returns immediately
+/// Serve captured bytes from a background thread via `wl-clipboard-rs`.
+/// Non-foreground copies run until selection takeover or MAX_SERVE_REQUESTS,
+/// avoiding forked children that inherited `blocking-*` names and parent FDs.
 pub fn persist_clipboard(data: ClipboardData) -> PersistenceResult<()> {
   // Validate data
   data.is_valid()?;
 
-  // Prepare the copy operation
-  let prepared = prepare_clipboard_copy(&data)?;
-
-  // Fork and serve
-  fork_and_serve(prepared)
-}
-
-/// Prepare a clipboard copy operation with the selected MIME type.
-fn prepare_clipboard_copy(
-  data: &ClipboardData,
-) -> PersistenceResult<PreparedCopy> {
   let mut opts = Options::new();
   opts.clipboard(ClipboardType::Regular);
   opts.serve_requests(ServeRequests::Only(MAX_SERVE_REQUESTS));
-  opts.foreground(true); // we'll fork manually for better control
+  let (copy_mime, omit_additional) = copy_mime_type(&data.selected_mime);
+  if omit_additional {
+    opts.omit_additional_text_mime_types(true);
+  }
+  // Offer a private marker so the watcher skips its own selections instead
+  // of re-ingesting them (which could corrupt non-ASCII text via STRING or
+  // ping-pong concurrent copies). Keep the content bytes as the marker
+  // payload so pickers that fall back to the first offered type still read
+  // valid bytes, and list content first for plain-text alias expansion.
+  opts
+    .copy_multi(vec![
+      MimeSource {
+        source:    Source::Bytes(data.content.clone().into()),
+        mime_type: copy_mime,
+      },
+      MimeSource {
+        source:    Source::Bytes(data.content.into()),
+        mime_type: CopyMimeType::Specific(
+          crate::mime::STASH_PERSIST_MARKER_BASE.to_string(),
+        ),
+      },
+    ])
+    .map_err(|e| PersistenceError::PrepareFailed(e.to_string()))
+}
 
-  // Prepare the copy
-  let prepared = opts
-    .prepare_copy(
-      Source::Bytes(data.content.clone().into()),
-      CopyMimeType::Specific(data.selected_mime.clone()),
+// Use CopyMimeType::Text for plain text so XWayland and minimal clients get
+// standard aliases. Other textual types omit them to avoid serving non-plain
+// bytes (such as HTML) as text/plain.
+fn copy_mime_type(selected: &str) -> (CopyMimeType, bool) {
+  if crate::mime::mime_base(selected) == "text/plain" {
+    (CopyMimeType::Text, false)
+  } else {
+    (
+      CopyMimeType::Specific(selected.to_string()),
+      wl_clipboard_rs::utils::is_text(selected),
     )
-    .map_err(|e| PersistenceError::PrepareFailed(e.to_string()))?;
-
-  Ok(prepared)
-}
-
-/// Fork a child process to serve clipboard data.
-///
-/// The child process will:
-///
-/// 1. Register its process ID with the self-detection module
-/// 2. Serve clipboard requests until MAX_SERVE_REQUESTS
-/// 3. Exit cleanly
-///
-/// The parent stores the child `PID` in `SERVING_PID` and returns immediately.
-fn fork_and_serve(prepared: PreparedCopy) -> PersistenceResult<()> {
-  // Enable automatic child reaping to prevent zombie processes
-  // SAFETY: installing SIG_IGN for SIGCHLD is process-global and intentional
-  // for this helper, which only needs fire-and-forget clipboard children.
-  unsafe {
-    libc::signal(libc::SIGCHLD, libc::SIG_IGN);
-  }
-
-  // Replace any prior serving child: a new clipboard entry supersedes the
-  // old offer (the compositor will invalidate it anyway the moment the new
-  // selection is taken). Without this, the old child lingers serving stale
-  // data until MAX_SERVE_REQUESTS or invalidation.
-  let prior = SERVING_PID.swap(0, Ordering::SeqCst);
-  // SAFETY: signal 0 checks process existence without delivering a signal.
-  if prior > 0 && unsafe { libc::kill(prior, 0) } == 0 {
-    // SAFETY: `prior` is a live child PID recorded by this process.
-    unsafe {
-      libc::kill(prior, libc::SIGTERM);
-    }
-    log::debug!("terminated prior persistence child (pid: {prior})");
-  }
-
-  // Capture the watcher PID before fork so the child can detect parent death
-  // between fork and installing the death notification.
-  let parent_pid = unsafe { libc::getpid() };
-
-  match unsafe { libc::fork() } {
-    0 => {
-      // Ensure a persistence child cannot outlive the watcher that created it.
-      // This matters when the watcher is stopped: the child otherwise remains
-      // a detached Wayland clipboard owner with the copied data in memory.
-      // SAFETY: prctl only changes this child process's death notification.
-      unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-      }
-      if unsafe { libc::getppid() } != parent_pid {
-        exit(0);
-      }
-
-      // Child process - clear serving PID
-      SERVING_PID.store(0, Ordering::SeqCst);
-      serve_clipboard_child(prepared);
-      exit(0);
-    },
-
-    -1 => {
-      Err(PersistenceError::ForkFailed(
-        "libc::fork() returned -1".to_string(),
-      ))
-    },
-
-    pid => {
-      // Parent process, store child PID for loop detection
-      log::debug!("forked clipboard persistence process (pid: {pid})");
-      SERVING_PID.store(pid, Ordering::SeqCst);
-      Ok(())
-    },
-  }
-}
-
-/// Child process entry point for serving clipboard data.
-fn serve_clipboard_child(prepared: PreparedCopy) {
-  let pid = std::process::id() as i32;
-  log::debug!("clipboard persistence child process started (pid: {pid})");
-
-  // Serve clipboard requests. The PreparedCopy::serve() method blocks and
-  // handles all the Wayland protocol interactions internally via
-  // wl-clipboard-rs
-  match prepared.serve() {
-    Ok(()) => {
-      log::debug!("clipboard persistence: serve completed normally");
-    },
-
-    Err(e) => {
-      log::debug!("clipboard persistence: serve ended: {e}");
-    },
   }
 }
 
@@ -222,36 +127,31 @@ mod tests {
   #[test]
   fn test_clipboard_data_validation() {
     // Valid data
-    let valid = ClipboardData::new(
-      b"hello".to_vec(),
-      vec!["text/plain".to_string()],
-      "text/plain".to_string(),
-    );
+    let valid = ClipboardData::new(b"hello".to_vec(), "text/plain".to_string());
     assert!(valid.is_valid().is_ok());
 
     // Empty content
-    let empty = ClipboardData::new(
-      vec![],
-      vec!["text/plain".to_string()],
-      "text/plain".to_string(),
-    );
+    let empty = ClipboardData::new(vec![], "text/plain".to_string());
     assert!(matches!(
       empty.is_valid(),
       Err(PersistenceError::EmptyContent)
     ));
 
-    // No MIME types
-    let no_mimes =
-      ClipboardData::new(b"hello".to_vec(), vec![], "text/plain".to_string());
+    // No selected MIME type (or a non-content control target)
+    let no_mime = ClipboardData::new(b"hello".to_vec(), String::new());
     assert!(matches!(
-      no_mimes.is_valid(),
-      Err(PersistenceError::NoMimeTypes)
+      no_mime.is_valid(),
+      Err(PersistenceError::NoSelectedMime)
+    ));
+    let control = ClipboardData::new(b"hello".to_vec(), "TARGETS".to_string());
+    assert!(matches!(
+      control.is_valid(),
+      Err(PersistenceError::NoSelectedMime)
     ));
 
     // Too large
     let huge = ClipboardData::new(
       vec![0u8; 101 * 1024 * 1024], // 101MB
-      vec!["text/plain".to_string()],
       "text/plain".to_string(),
     );
     assert!(matches!(
@@ -262,14 +162,38 @@ mod tests {
 
   #[test]
   fn test_clipboard_data_creation() {
-    let data = ClipboardData::new(
-      b"test content".to_vec(),
-      vec!["text/plain".to_string(), "text/html".to_string()],
-      "text/plain".to_string(),
-    );
+    let data =
+      ClipboardData::new(b"test content".to_vec(), "text/plain".to_string());
 
     assert_eq!(data.content, b"test content");
-    assert_eq!(data.mime_types.len(), 2);
     assert_eq!(data.selected_mime, "text/plain");
+  }
+
+  #[test]
+  fn test_copy_mime_type_mapping() {
+    assert_eq!(
+      copy_mime_type("text/plain;charset=utf-8"),
+      (CopyMimeType::Text, false)
+    );
+    assert_eq!(copy_mime_type("Text/Plain"), (CopyMimeType::Text, false));
+    assert_eq!(
+      copy_mime_type("text/html"),
+      (CopyMimeType::Specific("text/html".to_string()), true)
+    );
+    assert_eq!(
+      copy_mime_type("text/uri-list"),
+      (CopyMimeType::Specific("text/uri-list".to_string()), true)
+    );
+    assert_eq!(
+      copy_mime_type("image/png"),
+      (CopyMimeType::Specific("image/png".to_string()), false)
+    );
+  }
+
+  #[test]
+  fn test_persist_marker_mime() {
+    let marker = crate::mime::STASH_PERSIST_MARKER_BASE;
+    assert!(crate::mime::is_stash_persist_marker(marker));
+    assert!(crate::mime::is_non_content_mime(marker));
   }
 }
