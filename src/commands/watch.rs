@@ -298,6 +298,51 @@ fn seed_current_selection(
   }
 }
 
+// Whether a Cleared may be a delayed echo of the source already replaced
+// by our persist offer. Only then is a live recheck worthwhile because a
+// real clear and a stale echo look identical by generation alone.
+fn cleared_keeps_cached_state(
+  seq: u64,
+  persisted_gen: u64,
+  cached: &[u8],
+) -> bool {
+  persisted_gen > 0 && seq <= persisted_gen && !cached.is_empty()
+}
+
+// True when the current selection is still our persist offer serving the
+// expected payload. The compositor is the only reliable witness here
+// because event order alone cannot separate a stale echo from a clear
+// that landed right after persisting.
+fn persisted_offer_is_live(expected: &[u8]) -> bool {
+  let types = match wl_clipboard_rs::paste::get_mime_types_ordered(
+    wl_clipboard_rs::paste::ClipboardType::Regular,
+    Seat::Unspecified,
+  ) {
+    Ok(types) => types,
+    Err(_) => return false,
+  };
+  if !types
+    .iter()
+    .any(|mime| crate::mime::is_stash_persist_marker(mime))
+  {
+    return false;
+  }
+  let marker = crate::mime::STASH_PERSIST_MARKER_BASE;
+  let mut reader = match wl_clipboard_rs::paste::get_contents(
+    wl_clipboard_rs::paste::ClipboardType::Regular,
+    Seat::Unspecified,
+    wl_clipboard_rs::paste::MimeType::Specific(marker),
+  ) {
+    Ok((reader, _)) => reader,
+    Err(_) => return false,
+  };
+  let deadline = std::time::Instant::now() + READ_TIMEOUT;
+  match read_pipe_timed(&mut reader, expected.len(), deadline, None) {
+    Ok(buf) => buf.as_slice() == expected,
+    Err(_) => false,
+  }
+}
+
 // Event generation announcements from dispatcher to reader (matched FIFO).
 enum GenMsg {
   Changed(u64, Vec<String>),
@@ -381,7 +426,12 @@ fn run_watcher_producer(
         },
         Ok(Some(ClipboardEvent::Cleared { .. })) => {
           backoff = Duration::from_millis(500);
-          let seq = latest_seq.fetch_add(1, Ordering::SeqCst) + 1;
+          // Cleared must not bump latest_seq. A paste-once source exits
+          // right after serving the read and the trailing Cleared would
+          // abort that read as superseded or make the consumer skip
+          // persisting a valid entry. Keeping the current generation lets
+          // the consumer recheck any active persist offer before clearing.
+          let seq = latest_seq.load(Ordering::SeqCst);
           if gen_tx.send(GenMsg::Cleared(seq)).is_err() {
             return;
           }
@@ -597,6 +647,8 @@ impl WatchCommand for SqliteClipboardDb {
     let mut last_hash: Option<u64> = None;
     // Generation of last_buf/last_mime for persist and expiry guards.
     let mut last_gen: u64 = 0;
+    // Generation of the last successful persist offer.
+    let mut persisted_gen: u64 = 0;
     // Last normalized payload, kept to check expiry without re-reading.
     let mut last_buf: Vec<u8> = Vec::new();
     let mut last_mime = String::new();
@@ -801,13 +853,20 @@ impl WatchCommand for SqliteClipboardDb {
 
                     if let Err(e) = clipboard_data.is_valid() {
                       log::debug!("clipboard persistence skipped: {e}");
-                    } else if let Err(e) = smol::unblock(move || {
-                      clipboard::persist_clipboard(clipboard_data)
-                    })
-                    .await
-                    {
+                    } else {
                       // Await so persists cannot overtake each other.
-                      log::debug!("clipboard persistence failed: {e}");
+                      match smol::unblock(move || {
+                        clipboard::persist_clipboard(clipboard_data)
+                      })
+                      .await
+                      {
+                        Ok(()) => {
+                          persisted_gen = seq;
+                        },
+                        Err(e) => {
+                          log::debug!("clipboard persistence failed: {e}");
+                        },
+                      }
                     }
                   }
 
@@ -864,10 +923,28 @@ impl WatchCommand for SqliteClipboardDb {
           }
         },
         Ok(WatchFetch::Cleared(seq)) => {
-          last_gen = seq;
-          last_hash = None;
-          last_buf.clear();
-          last_mime.clear();
+          // A delayed echo from the replaced source can arrive after
+          // our persist offer landed. Dropping state then would strand
+          // the live entry with no expiry path. Keep state only while
+          // the marker offer still serves the cached payload so a real
+          // clear right after persisting still resets dedup state.
+          let mut keep_cached = false;
+          if cleared_keeps_cached_state(seq, persisted_gen, &last_buf) {
+            let expected = last_buf.clone();
+            keep_cached =
+              smol::unblock(move || persisted_offer_is_live(&expected)).await;
+          }
+          if keep_cached {
+            log::debug!(
+              "ignoring stale clear for generation {seq} with live persist \
+               offer"
+            );
+          } else {
+            last_gen = seq;
+            last_hash = None;
+            last_buf.clear();
+            last_mime.clear();
+          }
         },
         Ok(WatchFetch::FetchFailed(e, seq)) => {
           last_gen = seq;
@@ -1280,5 +1357,20 @@ mod tests {
     // An offer of only control targets yields no content choice.
     let controls = vec!["TARGETS".to_string(), "SAVE_TARGETS".to_string()];
     assert!(crate::mime::select_primary_mime(&controls, "any").is_none());
+  }
+
+  #[test]
+  fn test_cleared_keeps_cached_state_gate() {
+    // No persist landed yet so every clear applies.
+    assert!(!super::cleared_keeps_cached_state(1, 0, b"data"));
+    assert!(!super::cleared_keeps_cached_state(0, 0, b"data"));
+    // A stale echo at or before the persisted generation may be kept
+    // pending the live recheck against the compositor.
+    assert!(super::cleared_keeps_cached_state(1, 1, b"data"));
+    assert!(super::cleared_keeps_cached_state(1, 2, b"data"));
+    // Clears past the persisted generation always apply.
+    assert!(!super::cleared_keeps_cached_state(3, 2, b"data"));
+    // Nothing cached means there is no state worth keeping.
+    assert!(!super::cleared_keeps_cached_state(1, 1, b""));
   }
 }
